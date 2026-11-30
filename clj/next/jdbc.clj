@@ -60,7 +60,12 @@
    "getMetaData"   (fn [self]
                      (let [m (jolt.host/tagged-table meta-tag)]
                        (jolt.host/ref-put! m :product (jolt.host/ref-get self :product))
-                       m))})
+                       m))
+   ;; migratus reads the columns of its table through a plain Statement
+   ;; (migratus.database/column-names, 1.6.8). The shim connection under the
+   ;; wrapper makes it, so it runs on this connection's handle and transaction.
+   "createStatement" (fn [self & _]
+                       (.createStatement (proto/connection (jolt.host/ref-get self :raw))))})
 (clojure.core/__register-class-methods! meta-tag
   {"getDatabaseProductName" (fn [self] (jolt.host/ref-get self :product))})
 (clojure.core/__register-instance-check!

@@ -73,7 +73,7 @@ which provides the same namespace:
 ```clojure
 {:deps {io.github.jolt-lang/db {:git/url "https://github.com/jolt-lang/db" :git/sha "..."}
         migratus/migratus {:git/url "https://github.com/yogthos/migratus"
-                           :git/tag "v1.6.6" :git/sha "b47dbbe721f217c88a5e5a8938534df00c62ca5d"
+                           :git/sha "fbc7e90d48b7b11bf83c498883fa5e7fcde3720d" ; 1.6.9
                            :exclusions [com.github.seancorfield/next.jdbc]}
         org.clojure/tools.logging {:git/url "https://github.com/jolt-lang/logging"
                                    :git/tag "v0.0.2" :git/sha "ec6747e55583118d881faf4ab41e68d7e587ce4c"}}}

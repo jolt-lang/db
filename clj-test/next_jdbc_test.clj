@@ -111,6 +111,13 @@
 
     (check "getMetaData names the product" "SQLite"
            (.getDatabaseProductName (.getMetaData conn)))
+    ;; migratus reads a table's columns this way. :memory: gives every
+    ;; connection its own database, so seeing t proves the statement ran here.
+    (check "createStatement runs a query on the connection" ["id" "x"]
+           (with-open [st (.createStatement conn)
+                       rs (.executeQuery st "select * from t where 1=0")]
+             (let [md (.getMetaData rs)]
+               (mapv #(.getColumnName md %) (range 1 (inc (.getColumnCount md)))))))
 
     (println "transactions with options")
     (nj/with-transaction [tx conn {:rollback-only true}]

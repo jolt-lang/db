@@ -277,8 +277,9 @@
    "isClosed"        (fn [self] (tget self :closed))})
 
 ;; --- java.sql.Statement ------------------------------------------------------
-;; createStatement is only used for the no-parameter execute path, which batches a
-;; single SQL string.
+;; createStatement backs the no-parameter execute path, which batches a single SQL
+;; string, and next.jdbc's connection wrapper, which forwards to it so migratus can
+;; read a table's columns through executeQuery.
 (defn- make-statement [conn]
   (let [t (tt :jdbc/statement)]
     (tput! t :conn conn) (tput! t :batch []) (tput! t :closed false) t))

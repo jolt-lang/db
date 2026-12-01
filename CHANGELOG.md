@@ -2,11 +2,22 @@
 
 ## Unreleased
 
-- A driver's connect failure (`{:jdbc/sql-error true}`) now reaches the caller
-  as `java.sql.SQLException`, as every other driver call already does.
+- **Behaviour change:** a driver's connect failure (`{:jdbc/sql-error true}`)
+  now reaches the caller as `java.sql.SQLException`, as every other driver call
+  already does. This applies to SQLite and PostgreSQL too, so a caller that
+  caught the driver's own exception type on connect has to catch
+  `SQLException`.
 - **Behaviour change:** `next.jdbc/execute!` and `execute-one!` honour
-  `:return-keys`, so on postgres and SQLite `:return-keys true` on an INSERT
+  `:return-keys`, so on postgres and SQLite `:return-keys true` on INSERT, UPDATE or DELETE
   answers the row, where it used to answer the update count.
+- next.jdbc map specs now carry `:read-only`, `:isolation-level` and `:schema`
+  through to clojure.jdbc, so `setReadOnly`, `setTransactionIsolation` and
+  `setSchema` are applied. On PostgreSQL `setSchema` sends `SET search_path`.
+- A connection string for a scheme nobody registered (`mysql://...` without
+  its driver required) is refused with a message that names only the scheme,
+  where it used to fall through to SQLite and echo the whole string. The
+  PostgreSQL uri built from a map percent-encodes the user and password, and a
+  `RETURNING` is kept for statements led by a comment or by `WITH ... INSERT`.
 - Drivers registered with `:returning? false` can report an `:insert-id` from
   `:execute-any` and `:execute-batch`. Their generated keys are
   `{:GENERATED_KEY n}` through `execute!`, `execute-one!`, `execute-batch!`

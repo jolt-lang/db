@@ -73,6 +73,11 @@
   (let [conn (nj/get-connection "sqlite::memory:")]
     (nj/execute! conn "create table t (id integer primary key, x integer)")
 
+    (check "normalize-spec keeps host, port, user, password and extra keys"
+           {:vendor "mysql" :name "app" :host "h" :port 3307 :user "u" :password "p" :read-only true}
+           (#'next.jdbc/normalize-spec {:dbtype "mysql" :dbname "app" :host "h" :port 3307
+                                        :user "u" :password "p" :read-only true}))
+
     (check "execute-batch! runs one sql across param groups" [1 1 1]
            (nj/execute-batch! conn "insert into t (x) values (?)" [[1] [2] [3]] {}))
     (check "execute-batch! rows landed" 3
@@ -314,7 +319,15 @@
 
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]
     (println "next.jdbc PG value model (" pg-uri ")")
-    (let [conn (nj/get-connection pg-uri)]
+    (let [u     (java.net.URI. pg-uri)
+          ui    (.getUserInfo u)
+          colon (.indexOf ui ":")
+          spec  {:dbtype "postgresql" :host (.getHost u) :port (.getPort u)
+                 :user (subs ui 0 colon) :password (subs ui (inc colon))
+                 :dbname (subs (.getPath u) 1)}
+          conn  (nj/get-connection pg-uri)]
+      (check "pg next.jdbc {:dbtype ...} spec with host and credentials connects" [{:one 1}]
+             (nj/execute! spec ["select 1 as one"]))
       (nj/execute! conn "drop table if exists nj_vals")
       (nj/execute! conn "create table nj_vals (id serial primary key, u uuid, n numeric(10,2), ts timestamp, tz timestamptz, d date, t time, tags text[], nums int4[])")
       (let [u (random-uuid)]

@@ -6,7 +6,8 @@
             [clojure.string :as str]
             [jdbc.core :as jc]
             [jdbc.proto]
-            [next.jdbc :as nj]))
+            [next.jdbc :as nj]
+            [next.jdbc.sql]))
 
 (defn- fake-driver []
   {:uri-prefixes ["fakedb:"]
@@ -19,8 +20,11 @@
    :close        (fn [h] (swap! (:state h) update :log conj :closed) nil)
    :query-raw    (fn [_ sql _] {:labels ["sql"] :rows [[sql]]})
    :update       (fn [_ _ _] 7)
-   :execute-any  (fn [_ _ _] {:labels [] :rows [] :count 3})
-   :execute-batch (fn [_ _ groups] (mapv (fn [_] {:labels [] :rows [] :count 1}) groups))
+   :execute-any  (fn [_ sql _]
+                   {:labels [] :rows [] :count 3
+                    :insert-id (if (str/starts-with? (str/lower-case sql) "insert") 41 0)})
+   :execute-batch (fn [_ _ groups]
+                    (vec (map-indexed (fn [i _] {:labels [] :rows [] :count 1 :insert-id (+ 50 i)}) groups)))
    :max-params   (fn [_] 99)
    :read-only?   (fn [h] (boolean (when (map? (:spec h)) (:read-only (:spec h)))))
    :set-read-only! (fn [h v]
@@ -69,4 +73,18 @@
   (check "registry: a refused driver leaves no entry" "unsupported vendor for this driver: bad"
          (try (jc/connection {:vendor "bad"}) :no (catch Exception e (ex-message e))))
   (check "registry: unknown string still falls back to sqlite" "SQLite"
-         (with-open [c (jc/connection ":memory:")] (.getDatabaseProductName (.getMetaData (jdbc.proto/connection c))))))
+         (with-open [c (jc/connection ":memory:")] (.getDatabaseProductName (.getMetaData (jdbc.proto/connection c)))))
+  (check "keys: execute! :return-keys on a non-RETURNING driver" [{:GENERATED_KEY 41}]
+         (nj/execute! "fakedb://x" ["insert into t values (1)"] {:return-keys true}))
+  (check "keys: execute-one! :return-keys on a non-RETURNING driver" {:GENERATED_KEY 41}
+         (nj/execute-one! "fakedb://x" ["insert into t values (1)"] {:return-keys true}))
+  (check "keys: no insert-id keeps the update count" {:next.jdbc/update-count 3}
+         (nj/execute-one! "fakedb://x" ["update t set a = 1"] {:return-keys true}))
+  (check "keys: sql/insert! sends no RETURNING and answers GENERATED_KEY" {:GENERATED_KEY 41}
+         (next.jdbc.sql/insert! "fakedb://x" :t {:a 1}))
+  (check "keys: execute-batch! :return-generated-keys per group" [{:GENERATED_KEY 50} {:GENERATED_KEY 51}]
+         (nj/execute-batch! "fakedb://x" "insert into t values (?)" [[1] [2]] {:return-generated-keys true}))
+  (check "keys: insert-multi! sends no RETURNING and answers GENERATED_KEY" [{:GENERATED_KEY 41}]
+         (next.jdbc.sql/insert-multi! "fakedb://x" :t [:a] [[1] [2]]))
+  (check "keys: clojure.jdbc insert! :returning gets GENERATED_KEY" [{:generated_key 41}]
+         (with-open [c (jc/connection "fakedb://x")] (vec (jc/insert! c :t {:a 1} {:returning true})))))

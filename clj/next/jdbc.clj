@@ -128,32 +128,55 @@
   (let [ks (mapv keyword labels)]
     (mapv (fn [vs] (zipmap ks vs)) rows)))
 
+(defn- execute-keys
+  "shim/execute-any for `q`, honouring :return-keys. A RETURNING driver gets
+  the clause appended (when the statement takes one), so the rows come back as
+  a result set. Any other driver runs the statement as written, and a positive
+  :insert-id in its answer becomes :generated-key."
+  [w q opts]
+  (let [[sql params] (sqlvec q)
+        rk (:return-keys opts)
+        conn (shim-of w)]
+    (if-not rk
+      (shim/execute-any conn sql params)
+      (if (shim/returning? conn)
+        (shim/execute-any conn (or (shim/with-returning sql rk) sql) params)
+        (let [res (shim/execute-any conn sql params)
+              id (:insert-id res)]
+          (if (and (empty? (:labels res)) id (pos? id))
+            (assoc res :generated-key id)
+            res))))))
+
 (defn execute!
   "Run a statement ([sql & params] or a string) against a connectable. Answers
   the row maps when the statement returns a result set, and
-  [{:next.jdbc/update-count n}] otherwise — the upstream shape."
+  [{:next.jdbc/update-count n}] otherwise, the upstream shape. With
+  :return-keys the generated keys come back as rows: on a RETURNING driver the
+  statement gets RETURNING * (or RETURNING the names, for a vector), on any
+  other one [{:GENERATED_KEY id}] when the statement made an id."
   ([connectable q] (execute! connectable q {}))
-  ([connectable q _opts]
+  ([connectable q opts]
    (call-with-connection connectable
      (fn [w]
-       (let [[sql params] (sqlvec q)
-             {:keys [labels rows count]} (shim/execute-any (shim-of w) sql params)]
-         (if (seq labels)
-           (rows->maps labels rows)
-           [{:next.jdbc/update-count count}]))))))
+       (let [{:keys [labels rows count generated-key]} (execute-keys w q opts)]
+         (cond
+           (seq labels) (rows->maps labels rows)
+           generated-key [{:GENERATED_KEY generated-key}]
+           :else [{:next.jdbc/update-count count}]))))))
 
 (defn execute-one!
   "Like execute!, but answers the FIRST row map (nil when the result set is
-  empty), or {:next.jdbc/update-count n} for a statement with no result set."
+  empty), or {:next.jdbc/update-count n} for a statement with no result set.
+  :return-keys is read as in execute!."
   ([connectable q] (execute-one! connectable q {}))
-  ([connectable q _opts]
+  ([connectable q opts]
    (call-with-connection connectable
      (fn [w]
-       (let [[sql params] (sqlvec q)
-             {:keys [labels rows count]} (shim/execute-any (shim-of w) sql params)]
-         (if (seq labels)
-           (when-let [r (first rows)] (zipmap (mapv keyword labels) r))
-           {:next.jdbc/update-count count}))))))
+       (let [{:keys [labels rows count generated-key]} (execute-keys w q opts)]
+         (cond
+           (seq labels) (when-let [r (first rows)] (zipmap (mapv keyword labels) r))
+           generated-key {:GENERATED_KEY generated-key}
+           :else {:next.jdbc/update-count count}))))))
 
 (defn plan
   "A reducible over the rows of `q`. The drivers hand back every row at once
@@ -199,9 +222,15 @@
    (call-with-connection connectable
      (fn [w]
        (let [res (shim/execute-batch (shim-of w) sql (mapv vec param-groups))]
-         (if (:return-generated-keys opts)
+         (cond
+           (and (:return-generated-keys opts) (every? (comp empty? :labels) res))
+           ;; no result sets: a driver without RETURNING reports an id per group
+           (into [] (comp (keep :insert-id) (filter pos?)
+                          (map (fn [id] {:GENERATED_KEY id})))
+                 res)
+           (:return-generated-keys opts)
            (into [] (mapcat (fn [{:keys [labels rows]}] (rows->maps labels rows))) res)
-           (mapv :count res)))))))
+           :else (mapv :count res)))))))
 
 (defn transact*
   "Run (f tx-connection) in a transaction on the connectable. Options:

@@ -262,18 +262,32 @@
   (let [n (tget self :max-rows)]
     {:labels labels :rows (if (and n (pos? n)) (vec (take n rows)) rows)}))
 
-;; RETURNING is how the generated keys come back, since neither driver has a
-;; JDBC-style generated-keys channel. :all / true asks for the whole row, which is
-;; what postgres' own driver gives for RETURN_GENERATED_KEYS; a sequence of names
-;; asks for those columns.
+;; RETURNING is how the generated keys come back on a driver that has the clause,
+;; since neither has a JDBC-style generated-keys channel. :all / true asks for the
+;; whole row, which is what postgres' own driver gives for RETURN_GENERATED_KEYS;
+;; a sequence of names asks for those columns. Only INSERT, UPDATE and DELETE take
+;; a RETURNING, and a statement that already has one is left alone.
+(defn with-returning
+  "sql with a RETURNING clause appended, or nil when none applies. `r` is true or
+  :all for RETURNING *, or a seq of names for RETURNING a, b. A trailing ; and
+  whitespace are dropped first. Anything that is not an INSERT, UPDATE or DELETE,
+  or that already says RETURNING, answers nil, as does any other `r`."
+  [sql r]
+  (when (and (re-find #"(?i)^\s*(INSERT|UPDATE|DELETE)\b" sql)
+             (not (re-find #"(?i)\bRETURNING\b" sql)))
+    (let [base (str/trimr (str/replace sql #";\s*$" ""))]
+      (cond
+        (or (true? r) (= :all r)) (str base " RETURNING *")
+        (sequential? r)           (str base " RETURNING " (str/join ", " (map name r)))
+        :else                     nil))))
+
 (defn- returning-sql [self]
-  (let [r (tget self :returning)
-        sql (str/trimr (str/replace (tget self :sql) #";\s*$" ""))]
-    (cond
-      (or (true? r) (= :all r)) (str sql " RETURNING *")
-      (sequential? r)           (str sql " RETURNING "
-                                     (str/join ", " (map name r)))
-      :else                     nil)))
+  (with-returning (tget self :sql) (tget self :returning)))
+
+;; A driver without RETURNING reports the last generated id, the way Connector/J
+;; does: one GENERATED_KEY column, and no row when there was no id.
+(defn- insert-id-keys [id]
+  {:labels ["GENERATED_KEY"] :rows (if (and id (pos? id)) [[id]] [])})
 
 (clojure.core/__register-class-methods! :jdbc/prepared
   {"setObject" (fn [self i v] (tput! self :params (assoc (tget self :params) i v)) nil)
@@ -288,12 +302,22 @@
    "executeUpdate" (fn [self]
                      (let [conn (tget self :conn)
                            params (param-vec self)]
-                       (if-let [rsql (returning-sql self)]
+                       (cond
+                         (and (tget self :returning) (not (returning? conn)))
+                         ;; no RETURNING on this driver: run it once and keep the
+                         ;; insert id for getGeneratedKeys
+                         (let [res (execute-any conn (tget self :sql) params)]
+                           (tput! self :keys (insert-id-keys (:insert-id res)))
+                           (:count res))
+
+                         (returning-sql self)
                          ;; run it as a query so the RETURNING rows can be handed
                          ;; back from getGeneratedKeys, and report the row count
-                         (let [res (run-query conn rsql params)]
+                         (let [res (run-query conn (returning-sql self) params)]
                            (tput! self :keys res)
                            (count (:rows res)))
+
+                         :else
                          (do (tput! self :keys nil)
                              (run-update conn (tget self :sql) params)))))
 
@@ -311,13 +335,20 @@
    ;; the RETURNING rows of every group come back from getGeneratedKeys, as
    ;; they do from a JVM driver after a batch.
    "executeBatch" (fn [self]
-                    (let [rsql (returning-sql self)
-                          res (execute-batch (tget self :conn) (or rsql (tget self :sql))
+                    (let [conn (tget self :conn)
+                          plain? (and (tget self :returning) (not (returning? conn)))
+                          rsql (when-not plain? (returning-sql self))
+                          res (execute-batch conn (or rsql (tget self :sql))
                                              (tget self :batch))]
                       (tput! self :batch [])
-                      (tput! self :keys (when rsql
-                                          {:labels (or (:labels (first res)) [])
-                                           :rows (into [] (mapcat :rows) res)}))
+                      (tput! self :keys
+                             (cond
+                               plain? {:labels ["GENERATED_KEY"]
+                                       :rows (into [] (comp (keep :insert-id) (filter pos?)
+                                                            (map vector))
+                                                   res)}
+                               rsql   {:labels (or (:labels (first res)) [])
+                                       :rows (into [] (mapcat :rows) res)}))
                       (mapv :count res)))
 
    "setQueryTimeout" (fn [self _] nil)

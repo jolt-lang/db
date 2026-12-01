@@ -6,8 +6,9 @@
 
   Rows are unqualified lower-cased keyword maps (see next.jdbc), so
   result-set builder-fns are ignored. Generated keys come back through
-  RETURNING *, as neither driver has a generated-keys channel: they are the
-  whole inserted row, which is also what postgres' own JDBC driver reports."
+  RETURNING * on a driver that has the clause: the whole inserted row, which
+  is also what postgres' own JDBC driver reports. A driver without it answers
+  {:GENERATED_KEY id}."
   (:require [db.jdbc-shim :as shim]
             [jdbc.core :as jc]
             [jdbc.proto :as proto]
@@ -29,18 +30,14 @@
    (njdbc/call-with-connection connectable
      (fn [w] (jc/fetch (njdbc/conn-raw w) q (dissoc opts :builder-fn))))))
 
-(defn- returning [[sql & params] opts]
-  (if (false? (:return-keys opts))
-    (into [sql] params)
-    (into [(str sql " RETURNING *")] params)))
-
 (defn insert!
   "Insert one row map into table and return the generated keys (the inserted
   row), or nil when a :suffix such as ON CONFLICT DO NOTHING skipped it.
   {:return-keys false} answers {:next.jdbc/update-count n} instead."
   ([connectable table key-map] (insert! connectable table key-map {}))
   ([connectable table key-map opts]
-   (njdbc/execute-one! connectable (returning (b/for-insert table key-map opts) opts) opts)))
+   (njdbc/execute-one! connectable (b/for-insert table key-map opts)
+                       (assoc opts :return-keys (get opts :return-keys true)))))
 
 (def ^:private max-rows-per-insert
   ;; past a few hundred rows a longer VALUES list buys little and costs parse time
@@ -60,12 +57,17 @@
             chunks (partition-all per rows)
             full (filter #(= per (count %)) chunks)
             tail (remove #(= per (count %)) chunks)
-            sql-for (fn [chunk] (returning (b/for-insert-multi table cols chunk opts) opts))]
+            returning? (shim/returning? (proto/connection (njdbc/conn-raw tx)))
+            sql-for (fn [chunk] (b/for-insert-multi table cols chunk opts))
+            batch-sql (fn [chunk]
+                        (let [[sql] (sql-for chunk)]
+                          (if returning? (shim/with-returning sql true) sql)))]
         (cond-> []
-          (seq full) (into (njdbc/execute-batch! tx (first (sql-for (first full)))
+          (seq full) (into (njdbc/execute-batch! tx (batch-sql (first full))
                                                  (map #(into [] cat %) full)
                                                  {:return-generated-keys true}))
-          (seq tail) (into (njdbc/execute! tx (sql-for (first tail)))))))
+          (seq tail) (into (njdbc/execute! tx (sql-for (first tail))
+                                           {:return-keys true})))))
     {}))
 
 (defn insert-multi!
@@ -95,7 +97,7 @@
      (let [opts (assoc opts :return-keys true)]
        (if (:batch opts)
          (insert-batched connectable table cols rows opts)
-         (njdbc/execute! connectable (returning (b/for-insert-multi table cols rows opts) opts))))
+         (njdbc/execute! connectable (b/for-insert-multi table cols rows opts) opts)))
      [])))
 
 (defn update!

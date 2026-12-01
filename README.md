@@ -31,14 +31,22 @@ construction at the native drivers instead of `DriverManager`.
 supported on both backends. Queries are strings or sqlvecs (`[sql & params]`,
 JDBC `?` placeholders — rewritten to `$N` for postgres).
 
-Generated keys come back through `RETURNING`, since neither driver has a JDBC
-generated-keys channel. `{:returning true}` (or `:all`) asks for the whole row,
-which is what postgres' own driver gives; a sequence of column names asks for
-those. Without it there are no generated keys to report, so `insert!` falls back
-to the update count, exactly as clojure.jdbc does on a driver that has none.
+Generated keys depend on the driver. SQLite and PostgreSQL come back through
+`RETURNING`, since neither has a JDBC generated-keys channel. `{:returning true}`
+(or `:all`) asks for the whole row, which is what postgres' own driver gives; a
+sequence of column names asks for those. Without it there are no generated keys
+to report, so `insert!` falls back to the update count, exactly as clojure.jdbc
+does on a driver that has none. A driver registered with `:returning? false`
+(MySQL, say) can report an `:insert-id` instead, and its generated keys answer
+`{:GENERATED_KEY n}`, Connector/J's name, holding the first id of a multi-row
+INSERT.
 
-`insert!` with `{:returning [:id]}` answers `({:id 1})`. `next.jdbc.sql/insert!`
-answers the generated keys map, the whole inserted row, as next.jdbc does;
+`insert!` with `{:returning [:id]}` answers `({:id 1})`. `next.jdbc`'s
+`execute!` and `execute-one!` honour `:return-keys`: a RETURNING driver answers
+the row (`RETURNING *`, or the names when it is a vector), and any other driver
+answers `{:GENERATED_KEY n}` when the statement made an id. `next.jdbc.sql/insert!`
+asks for keys unless told otherwise, so it answers the generated keys map, the
+whole inserted row on SQLite and PostgreSQL, as next.jdbc does;
 `{:return-keys false}` gives `{:next.jdbc/update-count 1}` instead.
 
 `next.jdbc.sql` has upstream's full surface: `query`, `insert!`,

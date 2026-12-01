@@ -120,6 +120,16 @@
             (shim/with-returning "with d as (delete from t) select 1" true)])
     (check "execute-one! :return-keys survives a trailing line comment" {:id 7 :name "gi"}
            (nj/execute-one! conn ["insert into ins (name) values (?) -- note" "gi"] {:return-keys true}))
+    (check "with-returning cuts a trailing ; and line or block comment before RETURNING"
+           ["insert into t values (1)\nRETURNING *" "insert into t values (1)\nRETURNING *"]
+           [(shim/with-returning "insert into t values (1); -- note" true)
+            (shim/with-returning "insert into t values (1);  /* c */  " true)])
+    (check "with-returning answers nil when a statement follows the ;" nil
+           (shim/with-returning "insert into t values (1); select 2" true))
+    (check "with-returning ignores a ; inside a string" "insert into t values (';')\nRETURNING *"
+           (shim/with-returning "insert into t values (';')" true))
+    (check "execute-one! :return-keys survives ; and a trailing comment" {:id 8 :name "hu"}
+           (nj/execute-one! conn ["insert into ins (name) values (?); -- note" "hu"] {:return-keys true}))
     (check "with-returning leaves a WITH ... SELECT alone" nil
            (shim/with-returning "with x as (select 1) select * from x" true))
     (check "execute! :return-keys on a select is not rewritten" [{:one 1}]
@@ -417,6 +427,9 @@
       (check "pg execute-one! :return-keys answers the row" {:id 4 :name "k"}
              (nj/execute-one! conn ["insert into nj_p (name) values (?)" "k"] {:return-keys true}))
       (nj/execute! conn ["delete from nj_p where name = ?" "k"])
+      (check "pg execute-one! :return-keys survives ; and a trailing comment" {:id 5 :name "m"}
+             (nj/execute-one! conn ["insert into nj_p (name) values ('m'); -- note"] {:return-keys true}))
+      (nj/execute! conn ["delete from nj_p where name = ?" "m"])
       (check "pg sql/update! answers the update count" {:next.jdbc/update-count 1}
              (sql/update! conn :nj_p {:name "bb"} {:name "b"}))
       (check "pg sql/get-by-id" "bb" (:name (sql/get-by-id conn :nj_p 2)))

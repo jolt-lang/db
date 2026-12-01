@@ -267,6 +267,28 @@
 ;; whole row, which is what postgres' own driver gives for RETURN_GENERATED_KEYS;
 ;; a sequence of names asks for those columns. Only INSERT, UPDATE and DELETE take
 ;; a RETURNING, and a statement that already has one is left alone.
+(defn- skip-quoted
+  "The index after the quoted run in sql that opens at i with quote character q."
+  [sql i q]
+  (let [n (count sql)]
+    (loop [j (inc i)]
+      (cond (>= j n) n
+            (= \\ (nth sql j)) (recur (+ j 2))
+            (= q (nth sql j)) (inc j)
+            :else (recur (inc j))))))
+
+(defn- skip-comment
+  "The index after the -- or /* */ comment that opens at i in sql, or nil when
+  none opens there."
+  [sql i]
+  (let [n (count sql)
+        c (nth sql i)
+        nxt (when (< (inc i) n) (nth sql (inc i)))]
+    (cond
+      (and (= c \-) (= nxt \-)) (let [j (str/index-of sql "\n" i)] (if j (inc j) n))
+      (and (= c \/) (= nxt \*)) (let [j (str/index-of sql "*/" (+ i 2))] (if j (+ j 2) n))
+      :else nil)))
+
 (defn- first-statement-word
   "The first of SELECT, INSERT, UPDATE, DELETE or REPLACE (upper-cased) found
   at parenthesis depth 0 in sql, skipping quoted strings, quoted identifiers and
@@ -274,21 +296,13 @@
   [sql]
   (let [n (count sql)
         kw #{"SELECT" "INSERT" "UPDATE" "DELETE" "REPLACE"}
-        skip-quoted (fn [i q]
-                      (loop [j (inc i)]
-                        (cond (>= j n) n
-                              (= \\ (nth sql j)) (recur (+ j 2))
-                              (= q (nth sql j)) (inc j)
-                              :else (recur (inc j)))))
         word-char? (fn [c] (or (Character/isLetterOrDigit c) (= c \_) (= c \$)))]
     (loop [i 0 depth 0]
       (when (< i n)
-        (let [c (nth sql i)
-              nxt (when (< (inc i) n) (nth sql (inc i)))]
+        (let [c (nth sql i)]
           (cond
-            (and (= c \-) (= nxt \-)) (recur (let [j (str/index-of sql "\n" i)] (if j (inc j) n)) depth)
-            (and (= c \/) (= nxt \*)) (recur (let [j (str/index-of sql "*/" (+ i 2))] (if j (+ j 2) n)) depth)
-            (contains? #{\' \" \`} c) (recur (skip-quoted i c) depth)
+            (skip-comment sql i) (recur (skip-comment sql i) depth)
+            (contains? #{\' \" \`} c) (recur (skip-quoted sql i c) depth)
             (= c \() (recur (inc i) (inc depth))
             (= c \)) (recur (inc i) (dec depth))
             (word-char? c)
@@ -298,6 +312,30 @@
                 w
                 (recur j depth)))
             :else (recur (inc i) depth)))))))
+
+(defn- first-semicolon
+  "The index of the first ; in sql outside quoted strings, quoted identifiers
+  and comments, or nil."
+  [sql]
+  (let [n (count sql)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (nth sql i)]
+          (cond
+            (skip-comment sql i) (recur (skip-comment sql i))
+            (contains? #{\' \" \`} c) (recur (skip-quoted sql i c))
+            (= c \;) i
+            :else (recur (inc i))))))))
+
+(defn- only-blank-after?
+  "True when sql from index i holds nothing but whitespace and comments."
+  [sql i]
+  (let [n (count sql)]
+    (loop [i i]
+      (cond (>= i n) true
+            (skip-comment sql i) (recur (skip-comment sql i))
+            (Character/isWhitespace (nth sql i)) (recur (inc i))
+            :else false))))
 
 (defn- dml-statement?
   "True when sql, after leading whitespace and -- or /* */ comments, starts with
@@ -313,19 +351,22 @@
 
 (defn with-returning
   "sql with a RETURNING clause appended, or nil when none applies. `r` is true or
-  :all for RETURNING *, or a seq of names for RETURNING a, b. A trailing ; and
-  whitespace are dropped first. Leading comments are skipped, and a WITH
+  :all for RETURNING *, or a seq of names for RETURNING a, b. The first ; outside
+  quotes and comments is cut along with any whitespace and comments after it, and
+  a statement with anything else after that ; answers nil. Leading comments are skipped, and a WITH
   statement counts when its main statement is an INSERT, UPDATE or DELETE.
   RETURNING goes on a new line so a trailing -- comment cannot swallow it. Anything that is
   not an INSERT, UPDATE or DELETE, or that already says RETURNING, answers nil, as does any other `r`."
   [sql r]
   (when (and (dml-statement? sql)
              (not (re-find #"(?i)\bRETURNING\b" sql)))
-    (let [base (str/trimr (str/replace sql #";\s*$" ""))]
-      (cond
-        (or (true? r) (= :all r)) (str base "\nRETURNING *")
-        (sequential? r)           (str base "\nRETURNING " (str/join ", " (map name r)))
-        :else                     nil))))
+    (let [semi (first-semicolon sql)]
+      (when (or (nil? semi) (only-blank-after? sql (inc semi)))
+        (let [base (str/trimr (if semi (subs sql 0 semi) sql))]
+          (cond
+            (or (true? r) (= :all r)) (str base "\nRETURNING *")
+            (sequential? r)           (str base "\nRETURNING " (str/join ", " (map name r)))
+            :else                     nil))))))
 
 (defn- returning-sql [self]
   (with-returning (tget self :sql) (tget self :returning)))

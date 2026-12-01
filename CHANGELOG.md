@@ -24,7 +24,8 @@
   and `insert!`, and a prepared statement's `getGeneratedKeys`.
 - `db.jdbc-shim/with-returning` is public. A statement that is not an INSERT,
   UPDATE or DELETE no longer gets RETURNING appended when it is prepared for
-  generated keys.
+  generated keys. A `; -- comment` after the statement is cut before `RETURNING`
+  goes on, and a statement with a second one after the `;` is left alone.
 - The `"MySQL"` dialect writes an offset without a limit as
   `LIMIT 18446744073709551615 OFFSET ?`.
 - Vendor dispatch in `db.jdbc-shim` now goes through `register-driver!`, so a

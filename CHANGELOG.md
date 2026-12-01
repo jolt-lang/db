@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `setTransactionIsolation` reaches the database. On PostgreSQL the level is
+  sent with `SET TRANSACTION` (inside a transaction) and `SET SESSION
+  CHARACTERISTICS`, and `getTransactionIsolation` asks the server. On SQLite
+  READ UNCOMMITTED sets `PRAGMA read_uncommitted`, and READ COMMITTED and
+  REPEATABLE READ run as SERIALIZABLE, as the xerial driver does. A level
+  outside the four throws `SQLException`. Drivers plug in through the optional
+  `:set-isolation!` and `:get-isolation` registry keys.
 - **Behaviour change:** a driver's connect failure (`{:jdbc/sql-error true}`)
   now reaches the caller as `java.sql.SQLException`, as every other driver call
   already does. This applies to SQLite and PostgreSQL too, so a caller that

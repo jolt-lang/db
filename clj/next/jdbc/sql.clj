@@ -61,7 +61,7 @@
             sql-for (fn [chunk] (b/for-insert-multi table cols chunk opts))
             batch-sql (fn [chunk]
                         (let [[sql] (sql-for chunk)]
-                          (if returning? (shim/with-returning sql true) sql)))]
+                          (or (when returning? (shim/with-returning sql true)) sql)))]
         (cond-> []
           (seq full) (into (njdbc/execute-batch! tx (batch-sql (first full))
                                                  (map #(into [] cat %) full)

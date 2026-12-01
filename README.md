@@ -114,7 +114,10 @@ same drivers: `get-datasource` / `get-connection`, `execute!` / `execute-one!`
 (rows for a result set, `{:next.jdbc/update-count n}` otherwise), `plan` (a
 reducible over the rows), `execute-batch!` (one SQL across a seq of parameter
 groups, answering per-group update counts), and `with-transaction` with its
-options map (`:isolation`, `:read-only`, `:rollback-only`). Every operation
+options map (`:isolation`, `:read-only`, `:rollback-only`). On postgres
+`:isolation` runs the transaction at that level. sqlite has only SERIALIZABLE
+and READ UNCOMMITTED, so like its JDBC driver it runs READ COMMITTED and
+REPEATABLE READ as SERIALIZABLE. Every operation
 takes a connection, a datasource, or a db-spec; a datasource or spec opens a
 connection owned by that call. Rows are unqualified lower-cased keyword maps —
 the drivers cannot see table names, so upstream's qualified default is not
@@ -177,6 +180,8 @@ dbspec map is matched on `:subprotocol`, `:vendor` or `:dbtype` against
 | `:read-only?` | optional, `(fn [handle] bool)`, the initial `isReadOnly` (default false) |
 | `:set-read-only!` | optional, `(fn [handle bool] nil)`; it may throw to refuse |
 | `:set-schema!` | optional, `(fn [handle schema] nil)`; without it `setSchema` does nothing |
+| `:set-isolation!` | optional, `(fn [handle level in-transaction?] nil)`, called with one of 1, 2, 4, 8; without it the level is only recorded |
+| `:get-isolation` | optional, `(fn [handle] level)`; without it `getTransactionIsolation` answers the last level set, or `:isolation` |
 
 ```clojure
 (db.jdbc-shim/register-driver! :mydb
@@ -197,13 +202,19 @@ dbspec map is matched on `:subprotocol`, `:vendor` or `:dbtype` against
 
 ## Requirements
 
-`jolt` **v0.7.3 or newer** on PATH; the system `libsqlite3` (preinstalled on macOS
+`jolt` **v0.8.0 or newer** on PATH; the system `libsqlite3` (preinstalled on macOS
 and most Linux distros). PostgreSQL support additionally needs `libpq` at runtime.
 
-The version floor is not cosmetic. The shim needs three host fixes that landed in
-v0.7.3: `with-open` on a `reify`, a parenthesised `(Class/FIELD)` reading the
-field, and a protocol extended to a library-declared class actually dispatching.
-On an older jolt this library fails at load or at the first connection.
+The version floor is not cosmetic, and `deps.edn` declares it as
+`:jolt/min-version "0.8.0"`. In jolt 0.8.0 `jolt.ffi/write` takes the value
+before the offset, and the native bindings here are written that way. An older
+runtime reads the same call with the two integers swapped, so it writes to the
+wrong place instead of failing.
+
+The shim also needs three host fixes that landed in v0.7.3: `with-open` on a
+`reify`, a parenthesised `(Class/FIELD)` reading the field, and a protocol
+extended to a library-declared class actually dispatching. On a jolt older than
+that, this library fails at load or at the first connection.
 
 ## Test
 

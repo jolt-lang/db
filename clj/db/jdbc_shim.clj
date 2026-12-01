@@ -97,7 +97,8 @@
 
   Required keys: :uri-prefixes :vendor-names :connect :close :query-raw :update
   :execute-any :execute-batch :max-params :product-name :isolation :returning?.
-  Optional keys: :class-names :read-only? :set-read-only! :set-schema!."
+  Optional keys: :class-names :read-only? :set-read-only! :set-schema!
+  :set-isolation! :get-isolation."
   [vendor-kw m]
   (let [missing (vec (remove #(contains? m %) required-driver-keys))]
     (when (seq missing)
@@ -525,12 +526,35 @@
     ;; not a constant: sqlite serializes by nature and its JDBC driver answers
     ;; SERIALIZABLE, while postgres starts at READ_COMMITTED like other MVCC
     ;; engines. Reporting 2 for both told a caller sqlite was weaker than it is.
+    ;; A driver with a :get-isolation hook is asked instead, so this is only its
+    ;; fallback.
     (tput! t :isolation (:isolation m))
     (tput! t :savepoints [])
     (tput! t :closed false)
     t))
 
 (defn- exec! [conn sql] (run-update conn sql []))
+
+(def ^:private iso-levels
+  {1 "READ UNCOMMITTED" 2 "READ COMMITTED" 4 "REPEATABLE READ" 8 "SERIALIZABLE"})
+
+(defn- set-isolation!
+  "Refuse a level outside the four JDBC ones, then hand it to the driver's
+  :set-isolation! hook, if it has one, with whether a transaction is open. A
+  driver without the hook only records the level."
+  [conn level]
+  (when-not (iso-levels level)
+    (sql-error (str "Unsupported transaction isolation level: " level)))
+  (when-let [f (:set-isolation! (driver-of conn))]
+    (sql-try (f (handle conn) level (not (tget conn :autocommit))))))
+
+(defn- get-isolation
+  "The driver's :get-isolation hook when it has one, so a server-configured
+  default reads back correctly; otherwise the last level set."
+  [conn]
+  (if-let [f (:get-isolation (driver-of conn))]
+    (sql-try (f (handle conn)))
+    (tget conn :isolation)))
 
 (clojure.core/__register-class-methods! :jdbc/connection
   {"createStatement"  (fn [self & _] (make-statement self))
@@ -590,8 +614,8 @@
                    (tput! self :readonly (boolean v))
                    nil)
    "isReadOnly"  (fn [self] (tget self :readonly))
-   "setTransactionIsolation" (fn [self v] (tput! self :isolation v) nil)
-   "getTransactionIsolation" (fn [self] (tget self :isolation))
+   "setTransactionIsolation" (fn [self v] (set-isolation! self v) (tput! self :isolation v) nil)
+   "getTransactionIsolation" (fn [self] (get-isolation self))
    "setSchema" (fn [self s]
                  (when-let [f (and s (:set-schema! (driver-of self)))]
                    (sql-try (f (handle self) s)))
@@ -777,7 +801,16 @@
                       ;; stale after DDL (it reports the last DML statement)
                       :count (if (seq labels) 0 (- (sqlite/total-changes h) before))}))
   :execute-batch (fn [h sql groups] (sqlite/execute-batch h sql groups))
-  :max-params    (fn [h] (sqlite/max-params h))})
+  :max-params    (fn [h] (sqlite/max-params h))
+  ;; sqlite has only SERIALIZABLE and READ UNCOMMITTED, so like its JDBC driver
+  ;; it runs READ COMMITTED and REPEATABLE READ as SERIALIZABLE, which JDBC
+  ;; allows, and reports back the level it was given
+  :set-isolation! (fn [h level _]
+                    (sqlite/query-raw h (if (= 1 level)
+                                          "PRAGMA read_uncommitted = true"
+                                          "PRAGMA read_uncommitted = false")
+                                      [])
+                    nil)})
 
 (register-driver!
  :postgresql
@@ -796,7 +829,21 @@
   :execute-any   (fn [h sql params] (pg/execute-any h sql params))
   :execute-batch (fn [h sql groups] (pg/execute-batch h sql groups))
   :max-params    (fn [h] (pg/max-params h))
-  :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)})
+  :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)
+  ;; SET TRANSACTION covers a transaction the shim already opened (and fails,
+  ;; as pgjdbc does, once it has run a query), and the session form carries the
+  ;; level to later transactions
+  :set-isolation! (fn [h level in-tx?]
+                    (let [l (iso-levels level)]
+                      (when in-tx?
+                        (pg/exec h (str "SET TRANSACTION ISOLATION LEVEL " l) []))
+                      (pg/exec h (str "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " l) [])
+                      nil))
+  ;; asked, as pgjdbc does, so a server-configured default reads back correctly
+  :get-isolation (fn [h]
+                   (let [l (-> (pg/all-raw h "SHOW transaction_isolation" []) :rows ffirst
+                               str/upper-case)]
+                     (some (fn [[n s]] (when (= s l) n)) iso-levels)))})
 
 (defn- open-connection [[kw m] spec]
   (make-connection kw m (sql-try ((:connect m) spec))))

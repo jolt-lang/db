@@ -48,6 +48,27 @@
   (check "registry: vendor name in a map reaches the driver" 4
          (with-open [c (jc/connection {:vendor "fakedb"})]
            (.getTransactionIsolation (jdbc.proto/connection c))))
+  (check "registry: without an isolation hook the level is recorded" 2
+         (with-open [c (jc/connection "fakedb://x")]
+           (let [sc (jdbc.proto/connection c)]
+             (.setTransactionIsolation sc 2)
+             (.getTransactionIsolation sc))))
+  (check "registry: a level outside the four is refused" :caught
+         (with-open [c (jc/connection "fakedb://x")]
+           (try (.setTransactionIsolation (jdbc.proto/connection c) 3) :no
+                (catch java.sql.SQLException _ :caught))))
+  (shim/register-driver! :fakeiso
+                         (assoc (fake-driver)
+                                :uri-prefixes ["fakeiso:"] :vendor-names #{"fakeiso"}
+                                :set-isolation! (fn [h level in-tx?]
+                                                  (swap! (:state h) assoc :iso [level in-tx?]))
+                                :get-isolation (fn [h] (first (:iso @(:state h))))))
+  (check "registry: isolation hooks see the level and whether a transaction is open" [8 [8 true]]
+         (with-open [c (jc/connection "fakeiso://x")]
+           (let [sc (jdbc.proto/connection c)]
+             (.setAutoCommit sc false)
+             (.setTransactionIsolation sc 8)
+             [(.getTransactionIsolation sc) (:iso @(:state (jolt.host/ref-get sc :handle)))])))
   (check "registry: max-params" 99
          (with-open [c (jc/connection "fakedb://x")] (shim/max-params (jdbc.proto/connection c))))
   (check "registry: execute-any" 3

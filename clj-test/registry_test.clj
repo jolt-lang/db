@@ -3,6 +3,7 @@
   uri prefix and by vendor name, through jdbc.core and next.jdbc. Called from
   jdbc.core-test/-main; shares its check plumbing."
   (:require [db.jdbc-shim :as shim]
+            [clojure.string :as str]
             [jdbc.core :as jc]
             [jdbc.proto]
             [next.jdbc :as nj]))
@@ -55,7 +56,17 @@
            (let [sc (jdbc.proto/connection c)]
              [(try (.setReadOnly sc false) :no (catch java.sql.SQLException _ :caught)) (.isReadOnly sc)])))
   (check "registry: class names are findable" true (some? (Class/forName "test.FakeDriver")))
-  (check "registry: unknown vendor still refused" :caught
-         (try (jc/connection {:vendor "nosuchdb"}) :no (catch Exception _ :caught)))
+  (check "registry: unknown vendor still refused" true
+         (try (jc/connection {:vendor "nosuchdb"}) :no
+              (catch Exception e (str/includes? (ex-message e) "unsupported vendor"))))
+  (check "registry: missing required keys are refused and named" [true true]
+         (try (shim/register-driver! :bad (dissoc (fake-driver) :connect :max-params)) :no
+              (catch Exception e
+                [(str/includes? (ex-message e) ":connect") (str/includes? (ex-message e) ":max-params")])))
+  (check "registry: a vector :vendor-names is refused" true
+         (try (shim/register-driver! :bad (assoc (fake-driver) :vendor-names ["bad"])) :no
+              (catch Exception e (str/includes? (ex-message e) ":vendor-names"))))
+  (check "registry: a refused driver leaves no entry" "unsupported vendor for this driver: bad"
+         (try (jc/connection {:vendor "bad"}) :no (catch Exception e (ex-message e))))
   (check "registry: unknown string still falls back to sqlite" "SQLite"
          (with-open [c (jc/connection ":memory:")] (.getDatabaseProductName (.getMetaData (jdbc.proto/connection c))))))

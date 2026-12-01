@@ -86,6 +86,10 @@
 ;; map. See register-driver! for the keys a driver map carries.
 (def ^:private registry (atom {:order [] :drivers {}}))
 
+(def ^:private required-driver-keys
+  [:uri-prefixes :vendor-names :connect :close :query-raw :update :execute-any
+   :execute-batch :max-params :product-name :isolation :returning?])
+
 (defn register-driver!
   "Register the driver map `m` under `vendor-kw`. Registering a vendor again
   replaces its entry and keeps its place in the order. Every name in
@@ -95,6 +99,14 @@
   :execute-any :execute-batch :max-params :product-name :isolation :returning?.
   Optional keys: :class-names :read-only? :set-read-only! :set-schema!."
   [vendor-kw m]
+  (let [missing (vec (remove #(contains? m %) required-driver-keys))]
+    (when (seq missing)
+      (throw (ex-info (str "driver " vendor-kw " is missing required keys: "
+                           (str/join " " missing))
+                      {:vendor vendor-kw :missing missing})))
+    (when-not (set? (:vendor-names m))
+      (throw (ex-info (str "driver " vendor-kw " :vendor-names must be a set of strings")
+                      {:vendor vendor-kw :vendor-names (:vendor-names m)}))))
   (swap! registry
          (fn [{:keys [order drivers]}]
            {:order   (if (contains? drivers vendor-kw) order (conj order vendor-kw))
@@ -626,8 +638,11 @@
     (let [s (if (str/starts-with? spec "jdbc:") (subs spec 5) spec)]
       (if-let [d (driver-for-uri s)]
         (open-connection d s)
-        ;; no driver claims the string, so it is a sqlite path as it always was
-        (open-connection [:sqlite (get (:drivers @registry) :sqlite)] s)))
+        ;; no driver claims the string, so it is a sqlite path as it always was,
+        ;; and the whole string is the path
+        (if-let [m (get (:drivers @registry) :sqlite)]
+          (open-connection [:sqlite m] spec)
+          (sql-error "no driver claims this connection string and sqlite is not registered"))))
 
     (map? spec)
     (let [v (or (:subprotocol spec) (:vendor spec) (:dbtype spec))

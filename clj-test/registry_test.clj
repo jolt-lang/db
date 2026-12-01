@@ -110,4 +110,24 @@
   (check "keys: insert-multi! sends no RETURNING and answers GENERATED_KEY" [{:GENERATED_KEY 41}]
          (next.jdbc.sql/insert-multi! "fakedb://x" :t [:a] [[1] [2]]))
   (check "keys: clojure.jdbc insert! :returning gets GENERATED_KEY" [{:generated_key 41}]
-         (with-open [c (jc/connection "fakedb://x")] (vec (jc/insert! c :t {:a 1} {:returning true})))))
+         (with-open [c (jc/connection "fakedb://x")] (vec (jc/insert! c :t {:a 1} {:returning true}))))
+  (check "pg-uri percent-encodes user and password" "postgres://u%40x:p%40ss%2Fw%3Ard%25@h:5432/d"
+         (@#'shim/pg-uri {:host "h" :port 5432 :user "u@x" :password "p@ss/w:rd%" :dbname "d"}))
+  (check "pg-uri leaves unreserved characters and encodes UTF-8 bytes" "postgres://a-b._~:%20%C3%A9@h/d"
+         (@#'shim/pg-uri {:host "h" :user "a-b._~" :password " \u00e9" :dbname "d"}))
+  (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]
+    (let [u     (java.net.URI. pg-uri)
+          ui    (.getUserInfo u)
+          colon (.indexOf ui ":")
+          base  {:dbtype "postgresql" :host (.getHost u) :port (.getPort u)
+                 :user (subs ui 0 colon) :password (subs ui (inc colon))
+                 :dbname (subs (.getPath u) 1)}
+          role  "reg_pct_role"
+          pw    "p@ss/w:rd%"]
+      (nj/execute! base [(str "drop role if exists " role)])
+      (nj/execute! base [(str "create role " role " login password '" pw "'")])
+      (try
+        (check "pg: a role whose password needs encoding connects through a map spec" [{:one 1}]
+               (nj/execute! (assoc base :user role :password pw) ["select 1 as one"]))
+        (finally
+          (nj/execute! base [(str "drop role if exists " role)]))))))

@@ -571,6 +571,20 @@
   (fn [x] (shim-tags (get tag->class (tget x :jolt/type)))))
 
 ;; --- connection construction -------------------------------------------------
+(defn- pct-encode
+  "Percent-encode s as UTF-8 for a uri's userinfo: RFC 3986 unreserved
+  characters pass, every other byte becomes %XX. (URLEncoder would turn a space
+  into +, which a uri's userinfo does not read as a space.)"
+  [s]
+  (apply str
+         (map (fn [b]
+                (let [b (bit-and b 0xFF)
+                      c (char b)]
+                  (if (or (<= 65 b 90) (<= 97 b 122) (<= 48 b 57) (#{\- \. \_ \~} c))
+                    c
+                    (format "%%%02X" b))))
+              (.getBytes (str s) "UTF-8"))))
+
 (defn- pg-uri [{:keys [subname host port user password dbname] :as spec}]
   (let [;; subname is JDBC's //host:port/db
         sn (or subname "")
@@ -586,7 +600,7 @@
         user (or user (get params "user"))
         password (or password (get params "password"))]
     (str "postgres://"
-         (when user (str user (when password (str ":" password)) "@"))
+         (when user (str (pct-encode user) (when password (str ":" (pct-encode password))) "@"))
          (if (str/blank? hostport) (str (or host "127.0.0.1")
                                         (when port (str ":" port)))
              hostport)

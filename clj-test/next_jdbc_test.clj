@@ -303,6 +303,8 @@
            (hides? "jdbc:postgresql://h/db?user=u&password=SEKRIT"))
     (check "toString masks a uri held in the spec map" true
            (hides? {:connection-uri "postgresql://u:SEKRIT@h/db"}))
+    (check "toString masks a password in a nested map" true
+           (hides? {:vendor "postgresql" :properties {:password "SEKRIT"}}))
     (let [d (ds/open-datasource {:vendor "postgresql" :password "SEKRIT"})]
       (ds/close-datasource d)
       (check "the closed-datasource error data masks the password" true

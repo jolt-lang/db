@@ -28,8 +28,7 @@
   (cond (string? spec) (redact-uri spec)
         (map? spec)    (reduce-kv (fn [m k v]
                                     (assoc m k (cond (password-key? k) "****"
-                                                     (string? v)       (redact-uri v)
-                                                     :else             v)))
+                                                     :else             (redact v))))
                                   {} spec)
         :else          spec))
 

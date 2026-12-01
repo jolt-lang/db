@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 (2026-12-01)
 
 - `setTransactionIsolation` reaches the database. On PostgreSQL the level is
   sent with `SET TRANSACTION` (inside a transaction) and `SET SESSION

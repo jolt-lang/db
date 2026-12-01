@@ -655,7 +655,7 @@
   :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)})
 
 (defn- open-connection [[kw m] spec]
-  (make-connection kw m ((:connect m) spec)))
+  (make-connection kw m (sql-try ((:connect m) spec))))
 
 (defn connection
   "Open a java.sql.Connection shim for a clojure.jdbc dbspec. Recognises the

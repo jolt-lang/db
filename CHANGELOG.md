@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A driver's connect failure (`{:jdbc/sql-error true}`) now reaches the caller
+  as `java.sql.SQLException`, as every other driver call already does.
 - **Behaviour change:** `next.jdbc/execute!` and `execute-one!` honour
   `:return-keys`, so on postgres and SQLite `:return-keys true` on an INSERT
   answers the row, where it used to answer the update count.

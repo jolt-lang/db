@@ -16,7 +16,11 @@
    :product-name "FakeDB"
    :isolation    4
    :returning?   false
-   :connect      (fn [spec] {:spec spec :state (atom {:log [] :ro false})})
+   :connect      (fn [spec]
+                   (when-let [f (and (map? spec) (:fail-connect spec))]
+                     (throw (ex-info "fake connect refused"
+                                     (if (= f :raw) {} {:jdbc/sql-error true}))))
+                   {:spec spec :state (atom {:log [] :ro false})})
    :close        (fn [h] (swap! (:state h) update :log conj :closed) nil)
    :query-raw    (fn [_ sql _] {:labels ["sql"] :rows [[sql]]})
    :update       (fn [_ _ _] 7)
@@ -59,6 +63,13 @@
          (with-open [c (jc/connection {:vendor "fakedb" :read-only true})]
            (let [sc (jdbc.proto/connection c)]
              [(try (.setReadOnly sc false) :no (catch java.sql.SQLException _ :caught)) (.isReadOnly sc)])))
+  (check "registry: a connect failure is a java.sql.SQLException" :caught
+         (try (jc/connection {:vendor "fakedb" :fail-connect true}) :no
+              (catch java.sql.SQLException _ :caught)))
+  (check "registry: a non-sql connect failure passes through unchanged" :ex-info
+         (try (jc/connection {:vendor "fakedb" :fail-connect :raw}) :no
+              (catch java.sql.SQLException _ :sql)
+              (catch clojure.lang.ExceptionInfo _ :ex-info)))
   (check "registry: class names are findable" true (some? (Class/forName "test.FakeDriver")))
   (check "registry: unknown vendor still refused" true
          (try (jc/connection {:vendor "nosuchdb"}) :no

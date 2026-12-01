@@ -106,7 +106,10 @@ same drivers: `get-datasource` / `get-connection`, `execute!` / `execute-one!`
 (rows for a result set, `{:next.jdbc/update-count n}` otherwise), `plan` (a
 reducible over the rows), `execute-batch!` (one SQL across a seq of parameter
 groups, answering per-group update counts), and `with-transaction` with its
-options map (`:isolation`, `:read-only`, `:rollback-only`). Every operation
+options map (`:isolation`, `:read-only`, `:rollback-only`). On postgres
+`:isolation` runs the transaction at that level. sqlite has only SERIALIZABLE
+and READ UNCOMMITTED, so like its JDBC driver it runs READ COMMITTED and
+REPEATABLE READ as SERIALIZABLE. Every operation
 takes a connection, a datasource, or a db-spec; a datasource or spec opens a
 connection owned by that call. Rows are unqualified lower-cased keyword maps —
 the drivers cannot see table names, so upstream's qualified default is not

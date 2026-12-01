@@ -78,6 +78,9 @@
            (#'next.jdbc/normalize-spec {:dbtype "mysql" :dbname "app" :host "h" :port 3307
                                         :user "u" :password "p" :read-only true}))
 
+    (check "normalize-spec: :dbname wins over a stale :subname" {:vendor "postgresql" :name "a"}
+           (#'next.jdbc/normalize-spec {:dbtype "postgresql" :dbname "a" :subname "//h/b"}))
+
     (check "execute-batch! runs one sql across param groups" [1 1 1]
            (nj/execute-batch! conn "insert into t (x) values (?)" [[1] [2] [3]] {}))
     (check "execute-batch! rows landed" 3

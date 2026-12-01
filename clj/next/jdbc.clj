@@ -36,7 +36,7 @@
       (:connection-uri spec) (:connection-uri spec)
       (:jdbcUrl spec)        (str/replace-first (:jdbcUrl spec) "jdbc:" "")
       (:dbtype spec)         (-> spec
-                                 (dissoc :dbtype :dbname)
+                                 (dissoc :dbtype :dbname :subname)
                                  (assoc :vendor (:dbtype spec)
                                         :name   (or (:dbname spec) (:name spec) (:subname spec))))
       :else                  spec)

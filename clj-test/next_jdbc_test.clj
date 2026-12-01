@@ -320,6 +320,35 @@
                   (catch Exception e
                     (not (str/includes? (pr-str (ex-data e)) "SEKRIT")))))))
 
+  (println "transaction isolation reaches the database")
+  (let [c (nj/get-connection "sqlite::memory:")
+        pragma (fn [] (:read_uncommitted (nj/execute-one! c ["PRAGMA read_uncommitted"])))]
+    (.setTransactionIsolation (jdbc.proto/connection (nj/conn-raw c)) 1)
+    (check "sqlite READ_UNCOMMITTED sets PRAGMA read_uncommitted" 1 (pragma))
+    (.setTransactionIsolation (jdbc.proto/connection (nj/conn-raw c)) 8)
+    (check "sqlite SERIALIZABLE clears PRAGMA read_uncommitted" 0 (pragma))
+    (.setTransactionIsolation (jdbc.proto/connection (nj/conn-raw c)) 1)
+    (.setTransactionIsolation (jdbc.proto/connection (nj/conn-raw c)) 2)
+    (check "sqlite runs READ_COMMITTED as SERIALIZABLE" 0 (pragma))
+    (check "sqlite reports the level it was given" 2
+           (.getTransactionIsolation (jdbc.proto/connection (nj/conn-raw c))))
+    (check "sqlite refuses TRANSACTION_NONE" :threw
+           (threw? #(.setTransactionIsolation (jdbc.proto/connection (nj/conn-raw c)) 0)))
+    (.close c))
+  (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]
+    (let [c (nj/get-connection pg-uri)
+          level (fn [conn] (:transaction_isolation
+                            (nj/execute-one! conn ["SHOW transaction_isolation"])))]
+      (check "pg with-transaction :serializable runs SERIALIZABLE" "serializable"
+             (nj/with-transaction [tx c {:isolation :serializable}] (level tx)))
+      (check "pg the level is restored after the transaction" "read committed" (level c))
+      (.setTransactionIsolation (jdbc.proto/connection (nj/conn-raw c)) 4)
+      (check "pg setTransactionIsolation outside a transaction applies" "repeatable read" (level c))
+      (check "pg getTransactionIsolation asks the server" 4 (.getTransactionIsolation (jdbc.proto/connection (nj/conn-raw c))))
+      (nj/execute! c ["SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE"])
+      (check "pg getTransactionIsolation sees a level set in SQL" 8 (.getTransactionIsolation (jdbc.proto/connection (nj/conn-raw c))))
+      (.close c)))
+
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]
     (println "next.jdbc PG value model (" pg-uri ")")
     (let [u     (java.net.URI. pg-uri)

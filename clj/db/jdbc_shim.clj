@@ -332,14 +332,46 @@
     (tput! t :readonly false)
     ;; The isolation a connection reports before anyone sets one is the driver's,
     ;; not a constant: sqlite serializes by nature and its JDBC driver answers
-    ;; SERIALIZABLE, while postgres starts at READ_COMMITTED like other MVCC
-    ;; engines. Reporting 2 for both told a caller sqlite was weaker than it is.
+    ;; SERIALIZABLE. postgres is asked instead (get-isolation), so its 2 here
+    ;; is never read. Reporting 2 for both told a caller sqlite was weaker than it is.
     (tput! t :isolation (if (= vendor :sqlite) 8 2))
     (tput! t :savepoints [])
     (tput! t :closed false)
     t))
 
 (defn- exec! [conn sql] (run-update conn sql []))
+
+(def ^:private pg-levels
+  {1 "READ UNCOMMITTED" 2 "READ COMMITTED" 4 "REPEATABLE READ" 8 "SERIALIZABLE"})
+
+(defn- set-isolation!
+  "Send the level to the server. postgres takes all four: SET TRANSACTION covers
+  a transaction the shim already opened (and fails, as pgjdbc does, once it has
+  run a query), and the session form carries the level to later transactions.
+  sqlite has only SERIALIZABLE and READ UNCOMMITTED, so like its JDBC driver it
+  runs READ COMMITTED and REPEATABLE READ as SERIALIZABLE, which JDBC allows."
+  [conn level]
+  (case (vendor conn)
+    :sqlite
+    (case level
+      (2 4 8) (exec! conn "PRAGMA read_uncommitted = false")
+      1       (exec! conn "PRAGMA read_uncommitted = true")
+      (sql-error (str "Unsupported transaction isolation level: " level)))
+    :postgresql
+    (if-let [l (pg-levels level)]
+      (do (when-not (tget conn :autocommit)
+            (exec! conn (str "SET TRANSACTION ISOLATION LEVEL " l)))
+          (exec! conn (str "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " l)))
+      (sql-error (str "Unsupported transaction isolation level: " level)))))
+
+(defn- get-isolation
+  "postgres is asked, so a server-configured default reads back correctly."
+  [conn]
+  (case (vendor conn)
+    :sqlite     (tget conn :isolation)
+    :postgresql (let [l (-> (run-query conn "SHOW transaction_isolation" []) :rows ffirst
+                            str/upper-case)]
+                  (some (fn [[n s]] (when (= s l) n)) pg-levels))))
 
 (clojure.core/__register-class-methods! :jdbc/connection
   {"createStatement"  (fn [self & _] (make-statement self))
@@ -393,8 +425,8 @@
 
    "setReadOnly" (fn [self v] (tput! self :readonly (boolean v)) nil)
    "isReadOnly"  (fn [self] (tget self :readonly))
-   "setTransactionIsolation" (fn [self v] (tput! self :isolation v) nil)
-   "getTransactionIsolation" (fn [self] (tget self :isolation))
+   "setTransactionIsolation" (fn [self v] (set-isolation! self v) (tput! self :isolation v) nil)
+   "getTransactionIsolation" (fn [self] (get-isolation self))
    "setSchema" (fn [self s]
                  (when (and s (= :postgresql (vendor self)))
                    (exec! self (str "SET search_path TO " s)))

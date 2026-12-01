@@ -130,6 +130,15 @@
            (shim/with-returning "insert into t values (';')" true))
     (check "execute-one! :return-keys survives ; and a trailing comment" {:id 8 :name "hu"}
            (nj/execute-one! conn ["insert into ins (name) values (?); -- note" "hu"] {:return-keys true}))
+    (check "with-returning reads a backslash in '...' as a literal and '' as a continuation"
+           ["with x as (select '\\') insert into t select 1\nRETURNING *"
+            "with x as (select 'it''s') insert into t select 1\nRETURNING *"
+            "with x as (select E'\\'') insert into t select 1\nRETURNING *"]
+           [(shim/with-returning "with x as (select '\\') insert into t select 1" true)
+            (shim/with-returning "with x as (select 'it''s') insert into t select 1" true)
+            (shim/with-returning "with x as (select E'\\'') insert into t select 1" true)])
+    (check "with-returning leaves a WITH ... E'\\'' ... SELECT alone" nil
+           (shim/with-returning "with x as (select E'\\'') select 1" true))
     (check "with-returning leaves a WITH ... SELECT alone" nil
            (shim/with-returning "with x as (select 1) select * from x" true))
     (check "execute! :return-keys on a select is not rewritten" [{:one 1}]

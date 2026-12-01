@@ -268,13 +268,22 @@
 ;; a sequence of names asks for those columns. Only INSERT, UPDATE and DELETE take
 ;; a RETURNING, and a statement that already has one is left alone.
 (defn- skip-quoted
-  "The index after the quoted run in sql that opens at i with quote character q."
+  "The index after the quoted run in sql that opens at i with quote character q.
+  A doubled quote continues the run and a backslash is an ordinary character,
+  the way PostgreSQL (standard_conforming_strings) and SQLite read it. The
+  exception is a PostgreSQL escape string, a ' right after an E or e that is not
+  the tail of a longer word, where a backslash escapes the next character."
   [sql i q]
-  (let [n (count sql)]
+  (let [n (count sql)
+        word-char? (fn [c] (or (Character/isLetterOrDigit c) (= c \_) (= c \$)))
+        escape? (and (= q \') (pos? i) (contains? #{\E \e} (nth sql (dec i)))
+                     (or (< i 2) (not (word-char? (nth sql (- i 2))))))]
     (loop [j (inc i)]
       (cond (>= j n) n
-            (= \\ (nth sql j)) (recur (+ j 2))
-            (= q (nth sql j)) (inc j)
+            (and escape? (= \\ (nth sql j))) (recur (+ j 2))
+            (= q (nth sql j)) (if (and (< (inc j) n) (= q (nth sql (inc j))))
+                                (recur (+ j 2))
+                                (inc j))
             :else (recur (inc j))))))
 
 (defn- skip-comment

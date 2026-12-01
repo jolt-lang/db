@@ -139,6 +139,31 @@
             (shim/with-returning "with x as (select E'\\'') insert into t select 1" true)])
     (check "with-returning leaves a WITH ... E'\\'' ... SELECT alone" nil
            (shim/with-returning "with x as (select E'\\'') select 1" true))
+    (check "with-returning understands postgres dollar quotes"
+           ["insert into t values ($$ ; $$)\nRETURNING *"
+            "insert into t values ($$ ; $$)\nRETURNING *"
+            "insert into t values ($tag$ ; $tag$)\nRETURNING *"
+            "insert into t values ($1)\nRETURNING *"
+            "with x as (select $$'$$) insert into t select 1\nRETURNING *"]
+           [(shim/with-returning "insert into t values ($$ ; $$)" true)
+            (shim/with-returning "insert into t values ($$ ; $$); -- c" true)
+            (shim/with-returning "insert into t values ($tag$ ; $tag$)" true)
+            (shim/with-returning "insert into t values ($1)" true)
+            (shim/with-returning "with x as (select $$'$$) insert into t select 1" true)])
+    (check "with-returning sees the ; after a dollar quote holding a ' and answers nil" nil
+           (shim/with-returning "insert into t values ($$it's$$); select 2" true))
+    (check "with-returning answers nil for a second ; at the end" nil
+           (shim/with-returning "insert into t values (1);;" true))
+    (check "with-returning ignores a ; inside a block comment"
+           "insert into t values (1) /* ; */\nRETURNING *"
+           (shim/with-returning "insert into t values (1) /* ; */" true))
+    (check "with-returning: fooE'x' is no escape string, e'..' is, a backtick takes \\ literally"
+           ["with x as (select fooE'x\\') insert into t select 1\nRETURNING *"
+            "with x as (select e'a\\'b') insert into t select 1\nRETURNING *"
+            "with x as (select `a\\`) insert into t select 1\nRETURNING *"]
+           [(shim/with-returning "with x as (select fooE'x\\') insert into t select 1" true)
+            (shim/with-returning "with x as (select e'a\\'b') insert into t select 1" true)
+            (shim/with-returning "with x as (select `a\\`) insert into t select 1" true)])
     (check "with-returning leaves a WITH ... SELECT alone" nil
            (shim/with-returning "with x as (select 1) select * from x" true))
     (check "execute! :return-keys on a select is not rewritten" [{:one 1}]
@@ -439,6 +464,9 @@
       (check "pg execute-one! :return-keys survives ; and a trailing comment" {:id 5 :name "m"}
              (nj/execute-one! conn ["insert into nj_p (name) values ('m'); -- note"] {:return-keys true}))
       (nj/execute! conn ["delete from nj_p where name = ?" "m"])
+      (check "pg execute-one! :return-keys survives a dollar-quoted ; and a trailing comment" {:id 6 :name "a;b"}
+             (nj/execute-one! conn ["insert into nj_p (name) values ($$a;b$$); -- note"] {:return-keys true}))
+      (nj/execute! conn ["delete from nj_p where name = ?" "a;b"])
       (check "pg sql/update! answers the update count" {:next.jdbc/update-count 1}
              (sql/update! conn :nj_p {:name "bb"} {:name "b"}))
       (check "pg sql/get-by-id" "bb" (:name (sql/get-by-id conn :nj_p 2)))

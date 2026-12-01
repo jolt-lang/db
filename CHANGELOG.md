@@ -26,8 +26,9 @@
   UPDATE or DELETE no longer gets RETURNING appended when it is prepared for
   generated keys. A `; -- comment` after the statement is cut before `RETURNING`
   goes on, and a statement with a second one after the `;` is left alone.
-  Inside `'...'` a backslash is a literal and `''` continues the string, except in
-  a PostgreSQL `E'...'` string.
+  Inside `'...'`, `"..."` and backticks a backslash is a literal and a doubled
+  quote continues the string, except in a PostgreSQL `E'...'` string. A
+  `$tag$ ... $tag$` body is skipped whole, and a `$1` parameter is not one.
 - The `"MySQL"` dialect writes an offset without a limit as
   `LIMIT 18446744073709551615 OFFSET ?`.
 - Vendor dispatch in `db.jdbc-shim` now goes through `register-driver!`, so a

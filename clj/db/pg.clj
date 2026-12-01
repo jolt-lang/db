@@ -162,7 +162,7 @@
         (= x 95)                                ; _
         (> x 127))))                            ; postgres allows non-ascii here
 
-(defn- token-start?
+(defn token-start?
   "True when `i` begins a token rather than continuing an identifier. Postgres
   allows $ inside an identifier after the first character, so a$b$c is one name
   and not a dollar quote opening, and E only introduces an escape string when it
@@ -206,7 +206,7 @@
                                                              (recur (+ j 2) (dec depth)))
       :else (recur (inc j) depth))))
 
-(defn- dollar-tag-len
+(defn dollar-tag-len
   "Length of the $tag$ that opens at `i`, or nil when this $ does not open a
   dollar quote. The tag follows unquoted-identifier rules, so it cannot start
   with a digit, which is what keeps a positional $1 from being read as one."
@@ -220,7 +220,7 @@
         (ident-char? c)                 (recur (inc j))
         :else                           nil))))
 
-(defn- skip-dollar-quoted [sql len i taglen]
+(defn skip-dollar-quoted [sql len i taglen]
   (let [tag (subs sql i (+ i taglen))]
     (if-let [close (str/index-of sql tag (+ i taglen))]
       (+ close taglen)

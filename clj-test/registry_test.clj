@@ -97,6 +97,11 @@
                  (catch java.sql.SQLException e (ex-message e)))]
     (check "registry: sqlite open failure on a credential-shaped path does not echo it" false
            (str/includes? msg "secretpw")))
+  (doseq [p ["//nohost/db?user=u&password=pwsecret" "nodir9:3306/db?password=pwsecret"]]
+    (check (str "registry: sqlite open failure never echoes the string " (subs p 0 7)) [true false]
+           (let [msg (try (jc/connection p) "no error"
+                          (catch java.sql.SQLException e (ex-message e)))]
+             [(str/includes? msg "sqlite open failed") (str/includes? msg "pwsecret")])))
   (check "keys: execute! :return-keys on a non-RETURNING driver" [{:GENERATED_KEY 41}]
          (nj/execute! "fakedb://x" ["insert into t values (1)"] {:return-keys true}))
   (check "keys: execute-one! :return-keys on a non-RETURNING driver" {:GENERATED_KEY 41}

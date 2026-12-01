@@ -5,6 +5,7 @@
   ;; clojure.jdbc running on top of it.
   (:require [db.jdbc]
             [next-jdbc-test]
+            [registry-test]
             [jdbc.core :as jdbc]
             ;; the placeholder rewriter lives in the pg driver; requiring it here
             ;; lets the sqlite-only run cover the lexer table. Loading db.pg does
@@ -333,6 +334,7 @@
            (jdbc/fetch conn "select 1 as one")))
 
   (next-jdbc-test/run check)
+  (registry-test/run check)
 
   (if (pos? @failures)
     (throw (ex-info "test failures" {:n @failures}))

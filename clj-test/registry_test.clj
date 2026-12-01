@@ -1,0 +1,61 @@
+(ns registry-test
+  "The driver registry in db.jdbc-shim: a pure-Clojure fake driver reached by
+  uri prefix and by vendor name, through jdbc.core and next.jdbc. Called from
+  jdbc.core-test/-main; shares its check plumbing."
+  (:require [db.jdbc-shim :as shim]
+            [jdbc.core :as jc]
+            [jdbc.proto]
+            [next.jdbc :as nj]))
+
+(defn- fake-driver []
+  {:uri-prefixes ["fakedb:"]
+   :vendor-names #{"fakedb"}
+   :class-names  ["test.FakeDriver"]
+   :product-name "FakeDB"
+   :isolation    4
+   :returning?   false
+   :connect      (fn [spec] {:spec spec :state (atom {:log [] :ro false})})
+   :close        (fn [h] (swap! (:state h) update :log conj :closed) nil)
+   :query-raw    (fn [_ sql _] {:labels ["sql"] :rows [[sql]]})
+   :update       (fn [_ _ _] 7)
+   :execute-any  (fn [_ _ _] {:labels [] :rows [] :count 3})
+   :execute-batch (fn [_ _ groups] (mapv (fn [_] {:labels [] :rows [] :count 1}) groups))
+   :max-params   (fn [_] 99)
+   :read-only?   (fn [h] (boolean (when (map? (:spec h)) (:read-only (:spec h)))))
+   :set-read-only! (fn [h v]
+                     (if (and (not v) (map? (:spec h)) (:read-only (:spec h)))
+                       (throw (ex-info "read-only connection" {:jdbc/sql-error true}))
+                       (swap! (:state h) update :log conj [:ro v]))
+                     nil)})
+
+(defn run [check]
+  (println "driver registry")
+  (shim/register-driver! :fakedb (fake-driver))
+  (check "registry: uri prefix reaches the driver" [{:sql "select 1"}]
+         (with-open [c (jc/connection "fakedb://x")] (jc/fetch c "select 1")))
+  (check "registry: jdbc: prefix is stripped" "FakeDB"
+         (with-open [c (jc/connection "jdbc:fakedb://x")]
+           (.getDatabaseProductName (.getMetaData (jdbc.proto/connection c)))))
+  (check "registry: vendor name in a map reaches the driver" 4
+         (with-open [c (jc/connection {:vendor "fakedb"})]
+           (.getTransactionIsolation (jdbc.proto/connection c))))
+  (check "registry: max-params" 99
+         (with-open [c (jc/connection "fakedb://x")] (shim/max-params (jdbc.proto/connection c))))
+  (check "registry: execute-any" 3
+         (with-open [c (jc/connection "fakedb://x")] (:count (shim/execute-any (jdbc.proto/connection c) "x" []))))
+  (check "registry: batch" [1 1]
+         (with-open [c (jc/connection "fakedb://x")] (mapv :count (shim/execute-batch (jdbc.proto/connection c) "x" [[1] [2]]))))
+  (check "registry: next.jdbc product name" "FakeDB"
+         (let [w (nj/get-connection "fakedb://x")]
+           (try (.getDatabaseProductName (.getMetaData w)) (finally (.close w)))))
+  (check "registry: read-only? sets the initial flag" true
+         (with-open [c (jc/connection {:vendor "fakedb" :read-only true})] (.isReadOnly (jdbc.proto/connection c))))
+  (check "registry: set-read-only! refusal is a SQLException and keeps the flag" [:caught true]
+         (with-open [c (jc/connection {:vendor "fakedb" :read-only true})]
+           (let [sc (jdbc.proto/connection c)]
+             [(try (.setReadOnly sc false) :no (catch java.sql.SQLException _ :caught)) (.isReadOnly sc)])))
+  (check "registry: class names are findable" true (some? (Class/forName "test.FakeDriver")))
+  (check "registry: unknown vendor still refused" :caught
+         (try (jc/connection {:vendor "nosuchdb"}) :no (catch Exception _ :caught)))
+  (check "registry: unknown string still falls back to sqlite" "SQLite"
+         (with-open [c (jc/connection ":memory:")] (.getDatabaseProductName (.getMetaData (jdbc.proto/connection c))))))

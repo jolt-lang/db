@@ -141,6 +141,43 @@ against the JDBC contract works unchanged. Migratus depends on this: its
 create `schema_migrations`. Errors raised by the drivers themselves also carry
 `:jdbc/sql-error true` in their `ex-data`.
 
+## Registering a driver
+
+Vendor dispatch goes through a registry in `db.jdbc-shim`. SQLite and PostgreSQL
+are registered through it, and a driver in another library can register the same
+way. `(register-driver! vendor-kw driver-map)` adds the driver, and registering
+the same vendor again replaces it. A uri string is matched against each driver's
+`:uri-prefixes` in registration order, after one leading `jdbc:` comes off. A
+dbspec map is matched on `:subprotocol`, `:vendor` or `:dbtype` against
+`:vendor-names`, lower-cased.
+
+| key | shape |
+|---|---|
+| `:uri-prefixes` | vector of strings, matched against the uri |
+| `:vendor-names` | set of lower-case strings |
+| `:connect` | `(fn [uri-or-spec-map] handle)`; a failure throws ex-info with `{:jdbc/sql-error true}` |
+| `:close` | `(fn [handle] nil)` |
+| `:query-raw` | `(fn [handle sql params] {:labels [..] :rows [[..]]})` |
+| `:update` | `(fn [handle sql params] count)` |
+| `:execute-any` | `(fn [handle sql params] {:labels :rows :count})` |
+| `:execute-batch` | `(fn [handle sql groups] [{:labels :rows :count} ...])` |
+| `:max-params` | `(fn [handle] n)` |
+| `:product-name` | string, what `getDatabaseProductName` answers |
+| `:isolation` | int, the `java.sql.Connection` isolation constant reported before anyone sets one |
+| `:returning?` | boolean, whether generated keys come back through `RETURNING` |
+| `:class-names` | optional, driver class names that `Class/forName` should find |
+| `:read-only?` | optional, `(fn [handle] bool)`, the initial `isReadOnly` (default false) |
+| `:set-read-only!` | optional, `(fn [handle bool] nil)`; it may throw to refuse |
+| `:set-schema!` | optional, `(fn [handle schema] nil)`; without it `setSchema` does nothing |
+
+```clojure
+(db.jdbc-shim/register-driver! :mydb
+  {:uri-prefixes ["mydb:"] :vendor-names #{"mydb"} :product-name "MyDB"
+   :isolation 4 :returning? false :max-params (fn [h] 65535)
+   :connect my/connect :close my/close :query-raw my/query-raw
+   :update my/update :execute-any my/execute-any :execute-batch my/execute-batch})
+```
+
 ## Layout
 
 - `db.sqlite` / `db.pg` — the native drivers (jolt.ffi bindings).

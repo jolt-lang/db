@@ -152,13 +152,19 @@ create `schema_migrations`. Errors raised by the drivers themselves also carry
 
 ## Requirements
 
-`jolt` **v0.7.3 or newer** on PATH; the system `libsqlite3` (preinstalled on macOS
+`jolt` **v0.8.0 or newer** on PATH; the system `libsqlite3` (preinstalled on macOS
 and most Linux distros). PostgreSQL support additionally needs `libpq` at runtime.
 
-The version floor is not cosmetic. The shim needs three host fixes that landed in
-v0.7.3: `with-open` on a `reify`, a parenthesised `(Class/FIELD)` reading the
-field, and a protocol extended to a library-declared class actually dispatching.
-On an older jolt this library fails at load or at the first connection.
+The version floor is not cosmetic, and `deps.edn` declares it as
+`:jolt/min-version "0.8.0"`. In jolt 0.8.0 `jolt.ffi/write` takes the value
+before the offset, and the native bindings here are written that way. An older
+runtime reads the same call with the two integers swapped, so it writes to the
+wrong place instead of failing.
+
+The shim also needs three host fixes that landed in v0.7.3: `with-open` on a
+`reify`, a parenthesised `(Class/FIELD)` reading the field, and a protocol
+extended to a library-declared class actually dispatching. On a jolt older than
+that, this library fails at load or at the first connection.
 
 ## Test
 

@@ -85,6 +85,18 @@
          (try (jc/connection {:vendor "bad"}) :no (catch Exception e (ex-message e))))
   (check "registry: unknown string still falls back to sqlite" "SQLite"
          (with-open [c (jc/connection ":memory:")] (.getDatabaseProductName (.getMetaData (jdbc.proto/connection c)))))
+  (let [msg (try (jc/connection "nosuch://u:secretpw@h/db") "no error"
+                 (catch java.sql.SQLException e (ex-message e)))]
+    (check "registry: an unregistered uri scheme is refused by scheme only" [true false]
+           [(str/includes? msg "nosuch") (str/includes? msg "secretpw")]))
+  (let [msg (try (nj/execute! "mysql://root:secretpw@h/db" ["select 1"]) "no error"
+                 (catch java.sql.SQLException e (ex-message e)))]
+    (check "registry: next.jdbc on an unregistered mysql uri keeps the password out" [true false]
+           [(str/includes? msg "mysql") (str/includes? msg "secretpw")]))
+  (let [msg (try (jc/connection "/nonexistent-dir/u:secretpw@h/db") "no error"
+                 (catch java.sql.SQLException e (ex-message e)))]
+    (check "registry: sqlite open failure on a credential-shaped path does not echo it" false
+           (str/includes? msg "secretpw")))
   (check "keys: execute! :return-keys on a non-RETURNING driver" [{:GENERATED_KEY 41}]
          (nj/execute! "fakedb://x" ["insert into t values (1)"] {:return-keys true}))
   (check "keys: execute-one! :return-keys on a non-RETURNING driver" {:GENERATED_KEY 41}

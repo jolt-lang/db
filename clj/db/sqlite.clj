@@ -69,7 +69,10 @@
       (let [rc (with-c-string path #(sqlite3-open % pp))
             db (ffi/read pp :pointer)]
         (when-not (= rc SQLITE-OK)
-          (throw (ex-info (str "sqlite open failed: " path)
+          ;; a path holding @ or :// may be a credentialed uri, so it is not echoed
+          (throw (ex-info (if (re-find #"@|://" path)
+                            "sqlite open failed"
+                            (str "sqlite open failed: " path))
                           {:rc rc :jdbc/sql-error true})))
         db)
       (finally (ffi/free pp)))))

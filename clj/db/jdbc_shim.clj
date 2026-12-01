@@ -670,10 +670,16 @@
       (if-let [d (driver-for-uri s)]
         (open-connection d s)
         ;; no driver claims the string, so it is a sqlite path as it always was,
-        ;; and the whole string is the path
-        (if-let [m (get (:drivers @registry) :sqlite)]
-          (open-connection [:sqlite m] spec)
-          (sql-error "no driver claims this connection string and sqlite is not registered"))))
+        ;; and the whole string is the path. A <scheme>:// string for any other
+        ;; scheme is a uri for a driver that was never required, and it may hold
+        ;; a password, so only the scheme is named.
+        (let [scheme (second (re-find #"^([A-Za-z][A-Za-z0-9+.-]*)://" s))]
+          (when (and scheme (not (#{"sqlite" "file"} (str/lower-case scheme))))
+            (sql-error (str "no driver registered for " scheme
+                            ":; require its driver namespace")))
+          (if-let [m (get (:drivers @registry) :sqlite)]
+            (open-connection [:sqlite m] spec)
+            (sql-error "no driver claims this connection string and sqlite is not registered")))))
 
     (map? spec)
     (let [v (or (:subprotocol spec) (:vendor spec) (:dbtype spec))

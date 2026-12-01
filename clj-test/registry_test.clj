@@ -118,6 +118,8 @@
          (with-open [c (jc/connection "fakedb://x")] (vec (jc/insert! c :t {:a 1} {:returning true}))))
   (check "pg-uri percent-encodes user and password" "postgres://u%40x:p%40ss%2Fw%3Ard%25@h:5432/d"
          (@#'shim/pg-uri {:host "h" :port 5432 :user "u@x" :password "p@ss/w:rd%" :dbname "d"}))
+  (check "pg-uri decodes :subname query values before encoding them" "postgres://u:p%40ss@h:5432/db"
+         (@#'shim/pg-uri {:subname "//h:5432/db?user=u&password=p%40ss"}))
   (check "pg-uri leaves unreserved characters and encodes UTF-8 bytes" "postgres://a-b._~:%20%C3%A9@h/d"
          (@#'shim/pg-uri {:host "h" :user "a-b._~" :password " \u00e9" :dbname "d"}))
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]

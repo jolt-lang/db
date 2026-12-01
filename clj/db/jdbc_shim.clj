@@ -631,6 +631,26 @@
                     (format "%%%02X" b))))
               (.getBytes (str s) "UTF-8"))))
 
+(defn- pct-decode
+  "Percent-decode s as UTF-8. `+` stays a plus, and a malformed escape is kept
+  as written."
+  [s]
+  (if-not (str/includes? s "%")
+    s
+    (let [bs (.getBytes ^String s "UTF-8")
+          n (alength bs)
+          out (java.io.ByteArrayOutputStream.)
+          hex (fn [b] (let [d (Character/digit (char (bit-and b 0xFF)) 16)] (when (<= 0 d) d)))]
+      (loop [i 0]
+        (when (< i n)
+          (let [b (aget bs i)
+                h (when (and (= b 37) (< (+ i 2) n)) (hex (aget bs (+ i 1))))
+                l (when h (hex (aget bs (+ i 2))))]
+            (if (and h l)
+              (do (.write out (int (+ (* 16 h) l))) (recur (+ i 3)))
+              (do (.write out (int (bit-and b 0xFF))) (recur (inc i)))))))
+      (String. (.toByteArray out) "UTF-8"))))
+
 (defn- pg-uri [{:keys [subname host port user password dbname] :as spec}]
   (let [;; subname is JDBC's //host:port/db
         sn (or subname "")
@@ -643,8 +663,9 @@
                  (into {} (map (fn [kv]
                                  (let [[k v] (str/split kv #"=" 2)] [k v]))
                                (str/split qs #"&"))))
-        user (or user (get params "user"))
-        password (or password (get params "password"))]
+        ;; map :user and :password are raw, but a query value is uri-encoded
+        user (or user (some-> (get params "user") pct-decode))
+        password (or password (some-> (get params "password") pct-decode))]
     (str "postgres://"
          (when user (str (pct-encode user) (when password (str ":" (pct-encode password))) "@"))
          (if (str/blank? hostport) (str (or host "127.0.0.1")

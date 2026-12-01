@@ -24,32 +24,32 @@
 ;; setTransactionIsolation gets 8 either way.
 
 (clojure.core/__register-class-statics! "java.sql.ResultSet"
-                                        {"TYPE_FORWARD_ONLY"        1003
-                                         "TYPE_SCROLL_INSENSITIVE"  1004
-                                         "TYPE_SCROLL_SENSITIVE"    1005
-                                         "CONCUR_READ_ONLY"         1007
-                                         "CONCUR_UPDATABLE"         1008
-                                         "HOLD_CURSORS_OVER_COMMIT" 1
-                                         "CLOSE_CURSORS_AT_COMMIT"  2
-                                         "FETCH_FORWARD"            1000
-                                         "FETCH_REVERSE"            1001
-                                         "FETCH_UNKNOWN"            1002})
+  {"TYPE_FORWARD_ONLY"        1003
+   "TYPE_SCROLL_INSENSITIVE"  1004
+   "TYPE_SCROLL_SENSITIVE"    1005
+   "CONCUR_READ_ONLY"         1007
+   "CONCUR_UPDATABLE"         1008
+   "HOLD_CURSORS_OVER_COMMIT" 1
+   "CLOSE_CURSORS_AT_COMMIT"  2
+   "FETCH_FORWARD"            1000
+   "FETCH_REVERSE"            1001
+   "FETCH_UNKNOWN"            1002})
 
 (clojure.core/__register-class-statics! "java.sql.Connection"
-                                        {"TRANSACTION_NONE"             0
-                                         "TRANSACTION_READ_UNCOMMITTED" 1
-                                         "TRANSACTION_READ_COMMITTED"   2
-                                         "TRANSACTION_REPEATABLE_READ"  4
-                                         "TRANSACTION_SERIALIZABLE"     8})
+  {"TRANSACTION_NONE"             0
+   "TRANSACTION_READ_UNCOMMITTED" 1
+   "TRANSACTION_READ_COMMITTED"   2
+   "TRANSACTION_REPEATABLE_READ"  4
+   "TRANSACTION_SERIALIZABLE"     8})
 
 (clojure.core/__register-class-statics! "java.sql.Statement"
-                                        {"RETURN_GENERATED_KEYS" 1
-                                         "NO_GENERATED_KEYS"     2
-                                         "CLOSE_CURRENT_RESULT"  1
-                                         "KEEP_CURRENT_RESULT"   2
-                                         "CLOSE_ALL_RESULTS"     3
-                                         "SUCCESS_NO_INFO"       -2
-                                         "EXECUTE_FAILED"        -3})
+  {"RETURN_GENERATED_KEYS" 1
+   "NO_GENERATED_KEYS"     2
+   "CLOSE_CURRENT_RESULT"  1
+   "KEEP_CURRENT_RESULT"   2
+   "CLOSE_ALL_RESULTS"     3
+   "SUCCESS_NO_INFO"       -2
+   "EXECUTE_FAILED"        -3})
 
 ;; --- shim object plumbing ----------------------------------------------------
 (defn- tt [tag] (jolt.host/tagged-table tag))
@@ -84,18 +84,18 @@
   "Execute `sql` and return {:labels [...] :rows [[v ...]]}."
   [conn sql params]
   (sql-try
-   (case (vendor conn)
-     :sqlite     (sqlite/query-raw (handle conn) sql params)
-     :postgresql (pg/all-raw (handle conn) sql params))))
+    (case (vendor conn)
+      :sqlite     (sqlite/query-raw (handle conn) sql params)
+      :postgresql (pg/all-raw (handle conn) sql params))))
 
 (defn- run-update
   "Execute `sql` and return the number of rows it affected."
   [conn sql params]
   (sql-try
-   (case (vendor conn)
-     :sqlite     (do (sqlite/query-raw (handle conn) sql params)
-                     (sqlite/changes (handle conn)))
-     :postgresql (pg/exec (handle conn) sql params))))
+    (case (vendor conn)
+      :sqlite     (do (sqlite/query-raw (handle conn) sql params)
+                      (sqlite/changes (handle conn)))
+      :postgresql (pg/exec (handle conn) sql params))))
 
 (defn execute-any
   "Execute `sql` ONCE and report both faces: {:labels [...] :rows [[...]]
@@ -105,14 +105,14 @@
   to learn which kind it was."
   [conn sql params]
   (sql-try
-   (case (vendor conn)
-     :sqlite     (let [before (sqlite/total-changes (handle conn))
-                       {:keys [labels rows]} (sqlite/query-raw (handle conn) sql params)]
-                   {:labels labels :rows rows
+    (case (vendor conn)
+      :sqlite     (let [before (sqlite/total-changes (handle conn))
+                        {:keys [labels rows]} (sqlite/query-raw (handle conn) sql params)]
+                    {:labels labels :rows rows
                      ;; a total-changes delta, not changes(): changes() reads
                      ;; stale after DDL (it reports the last DML statement)
-                    :count (if (seq labels) 0 (- (sqlite/total-changes (handle conn)) before))})
-     :postgresql (pg/execute-any (handle conn) sql params))))
+                     :count (if (seq labels) 0 (- (sqlite/total-changes (handle conn)) before))})
+      :postgresql (pg/execute-any (handle conn) sql params))))
 
 (defn execute-batch
   "Run `sql` once per parameter group: compiled once, and on postgres
@@ -141,10 +141,10 @@
   (let [t (tt :jdbc/rsmeta)] (tput! t :labels labels) t))
 
 (clojure.core/__register-class-methods! :jdbc/rsmeta
-                                        {"getColumnCount" (fn [self] (count (tget self :labels)))
+  {"getColumnCount" (fn [self] (count (tget self :labels)))
    ;; JDBC indexes columns from 1
-                                         "getColumnLabel" (fn [self i] (nth (tget self :labels) (dec i)))
-                                         "getColumnName"  (fn [self i] (nth (tget self :labels) (dec i)))})
+   "getColumnLabel" (fn [self i] (nth (tget self :labels) (dec i)))
+   "getColumnName"  (fn [self i] (nth (tget self :labels) (dec i)))})
 
 ;; --- java.sql.ResultSet ------------------------------------------------------
 ;; The drivers hand back every row at once, so this is a cursor over a vector
@@ -163,24 +163,24 @@
     (when (and (>= pos 0) (< pos (count rows))) (nth rows pos))))
 
 (clojure.core/__register-class-methods! :jdbc/resultset
-                                        {"next" (fn [self]
-                                                  (let [pos (inc (tget self :pos))]
-                                                    (tput! self :pos pos)
-                                                    (< pos (count (tget self :rows)))))
-                                         "getMetaData" (fn [self] (make-rsmeta (tget self :labels)))
-                                         "getObject" (fn [self i]
-                                                       (let [row (or (rs-current self) (sql-error "ResultSet not positioned on a row"))]
-                                                         (if (number? i)
-                                                           (nth row (dec i))
+  {"next" (fn [self]
+            (let [pos (inc (tget self :pos))]
+              (tput! self :pos pos)
+              (< pos (count (tget self :rows)))))
+   "getMetaData" (fn [self] (make-rsmeta (tget self :labels)))
+   "getObject" (fn [self i]
+                 (let [row (or (rs-current self) (sql-error "ResultSet not positioned on a row"))]
+                   (if (number? i)
+                     (nth row (dec i))
                      ;; by label, case-insensitively, as JDBC does
-                                                           (let [labels (tget self :labels)
-                                                                 idx (first (keep-indexed
-                                                                             (fn [n l] (when (= (str/lower-case l)
-                                                                                                (str/lower-case (str i))) n))
-                                                                             labels))]
-                                                             (if idx (nth row idx) (sql-error (str "no such column: " i)))))))
-                                         "close" (fn [self] (tput! self :closed true) nil)
-                                         "isClosed" (fn [self] (tget self :closed))})
+                     (let [labels (tget self :labels)
+                           idx (first (keep-indexed
+                                       (fn [n l] (when (= (str/lower-case l)
+                                                          (str/lower-case (str i))) n))
+                                       labels))]
+                       (if idx (nth row idx) (sql-error (str "no such column: " i)))))))
+   "close" (fn [self] (tput! self :closed true) nil)
+   "isClosed" (fn [self] (tget self :closed))})
 
 ;; --- java.sql.PreparedStatement ----------------------------------------------
 ;; Params arrive one at a time through .setObject at 1-based indexes, so collect
@@ -222,59 +222,59 @@
       :else                     nil)))
 
 (clojure.core/__register-class-methods! :jdbc/prepared
-                                        {"setObject" (fn [self i v] (tput! self :params (assoc (tget self :params) i v)) nil)
-                                         "setString" (fn [self i v] (tput! self :params (assoc (tget self :params) i v)) nil)
-                                         "setNull"   (fn [self i & _] (tput! self :params (assoc (tget self :params) i nil)) nil)
+  {"setObject" (fn [self i v] (tput! self :params (assoc (tget self :params) i v)) nil)
+   "setString" (fn [self i v] (tput! self :params (assoc (tget self :params) i v)) nil)
+   "setNull"   (fn [self i & _] (tput! self :params (assoc (tget self :params) i nil)) nil)
 
-                                         "executeQuery" (fn [self]
-                                                          (make-resultset
-                                                           (limit-rows self (run-query (tget self :conn) (tget self :sql)
-                                                                                       (param-vec self)))))
+   "executeQuery" (fn [self]
+                    (make-resultset
+                     (limit-rows self (run-query (tget self :conn) (tget self :sql)
+                                                 (param-vec self)))))
 
-                                         "executeUpdate" (fn [self]
-                                                           (let [conn (tget self :conn)
-                                                                 params (param-vec self)]
-                                                             (if-let [rsql (returning-sql self)]
+   "executeUpdate" (fn [self]
+                     (let [conn (tget self :conn)
+                           params (param-vec self)]
+                       (if-let [rsql (returning-sql self)]
                          ;; run it as a query so the RETURNING rows can be handed
                          ;; back from getGeneratedKeys, and report the row count
-                                                               (let [res (run-query conn rsql params)]
-                                                                 (tput! self :keys res)
-                                                                 (count (:rows res)))
-                                                               (do (tput! self :keys nil)
-                                                                   (run-update conn (tget self :sql) params)))))
+                         (let [res (run-query conn rsql params)]
+                           (tput! self :keys res)
+                           (count (:rows res)))
+                         (do (tput! self :keys nil)
+                             (run-update conn (tget self :sql) params)))))
 
    ;; An empty ResultSet when nothing was requested is what makes insert! fall back
    ;; to the update count, which is how it behaves on a driver without generated
    ;; keys.
-                                         "getGeneratedKeys" (fn [self]
-                                                              (make-resultset (or (tget self :keys) {:labels [] :rows []})))
+   "getGeneratedKeys" (fn [self]
+                        (make-resultset (or (tget self :keys) {:labels [] :rows []})))
 
-                                         "addBatch" (fn [self & _]
-                                                      (tput! self :batch (conj (tget self :batch) (param-vec self)))
-                                                      (tput! self :params {})
-                                                      nil)
+   "addBatch" (fn [self & _]
+                (tput! self :batch (conj (tget self :batch) (param-vec self)))
+                (tput! self :params {})
+                nil)
    ;; One prepared statement for the whole batch. When keys were asked for,
    ;; the RETURNING rows of every group come back from getGeneratedKeys, as
    ;; they do from a JVM driver after a batch.
-                                         "executeBatch" (fn [self]
-                                                          (let [rsql (returning-sql self)
-                                                                res (execute-batch (tget self :conn) (or rsql (tget self :sql))
-                                                                                   (tget self :batch))]
-                                                            (tput! self :batch [])
-                                                            (tput! self :keys (when rsql
-                                                                                {:labels (or (:labels (first res)) [])
-                                                                                 :rows (into [] (mapcat :rows) res)}))
-                                                            (mapv :count res)))
+   "executeBatch" (fn [self]
+                    (let [rsql (returning-sql self)
+                          res (execute-batch (tget self :conn) (or rsql (tget self :sql))
+                                             (tget self :batch))]
+                      (tput! self :batch [])
+                      (tput! self :keys (when rsql
+                                          {:labels (or (:labels (first res)) [])
+                                           :rows (into [] (mapcat :rows) res)}))
+                      (mapv :count res)))
 
-                                         "setQueryTimeout" (fn [self _] nil)
-                                         "setFetchSize"    (fn [self _] nil)
-                                         "setMaxRows"      (fn [self n] (tput! self :max-rows n) nil)
+   "setQueryTimeout" (fn [self _] nil)
+   "setFetchSize"    (fn [self _] nil)
+   "setMaxRows"      (fn [self n] (tput! self :max-rows n) nil)
    ;; java.sql.Statement declares getConnection, and a PreparedStatement is one:
    ;; clojure.jdbc's lazy cursor reads the connection back off the statement to
    ;; decide whether it is inside a transaction.
-                                         "getConnection"   (fn [self] (tget self :conn))
-                                         "close"           (fn [self] (tput! self :closed true) nil)
-                                         "isClosed"        (fn [self] (tget self :closed))})
+   "getConnection"   (fn [self] (tget self :conn))
+   "close"           (fn [self] (tput! self :closed true) nil)
+   "isClosed"        (fn [self] (tget self :closed))})
 
 ;; --- java.sql.Statement ------------------------------------------------------
 ;; createStatement backs the no-parameter execute path, which batches a single SQL
@@ -285,39 +285,39 @@
     (tput! t :conn conn) (tput! t :batch []) (tput! t :closed false) t))
 
 (clojure.core/__register-class-methods! :jdbc/statement
-                                        {"addBatch" (fn [self sql] (tput! self :batch (conj (tget self :batch) sql)) nil)
+  {"addBatch" (fn [self sql] (tput! self :batch (conj (tget self :batch) sql)) nil)
    ;; A batch entry that fails raises BatchUpdateException, not a bare
    ;; SQLException — that is the class the JVM throws and the one a caller
    ;; catches to tell "one statement in the batch failed" from any other SQL
    ;; error. The counts collected before the failure travel with it, as they do
    ;; on the JVM.
-                                         "executeBatch" (fn [self]
-                                                          (let [conn (tget self :conn)]
-                                                            (loop [sqls (seq (tget self :batch)) counts []]
-                                                              (if-not sqls
-                                                                counts
-                                                                (let [c (try (run-update conn (first sqls) [])
-                                                                             (catch Exception e
-                                                                               (throw (jolt.host/throwable
-                                                                                       "java.sql.BatchUpdateException"
-                                                                                       (str (ex-message e))))))]
-                                                                  (recur (next sqls) (conj counts c)))))))
-                                         "executeUpdate" (fn [self sql] (run-update (tget self :conn) sql []))
-                                         "executeQuery" (fn [self sql] (make-resultset (run-query (tget self :conn) sql [])))
-                                         "setQueryTimeout" (fn [self _] nil)
-                                         "getConnection" (fn [self] (tget self :conn))
-                                         "close" (fn [self] (tput! self :closed true) nil)})
+   "executeBatch" (fn [self]
+                    (let [conn (tget self :conn)]
+                      (loop [sqls (seq (tget self :batch)) counts []]
+                        (if-not sqls
+                          counts
+                          (let [c (try (run-update conn (first sqls) [])
+                                       (catch Exception e
+                                         (throw (jolt.host/throwable
+                                                 "java.sql.BatchUpdateException"
+                                                 (str (ex-message e))))))]
+                            (recur (next sqls) (conj counts c)))))))
+   "executeUpdate" (fn [self sql] (run-update (tget self :conn) sql []))
+   "executeQuery" (fn [self sql] (make-resultset (run-query (tget self :conn) sql [])))
+   "setQueryTimeout" (fn [self _] nil)
+   "getConnection" (fn [self] (tget self :conn))
+   "close" (fn [self] (tput! self :closed true) nil)})
 
 ;; --- java.sql.DatabaseMetaData -----------------------------------------------
 (defn- make-dbmeta [conn]
   (let [t (tt :jdbc/dbmeta)] (tput! t :conn conn) t))
 
 (clojure.core/__register-class-methods! :jdbc/dbmeta
-                                        {"getDatabaseProductName" (fn [self]
-                                                                    (case (vendor (tget self :conn))
-                                                                      :sqlite "SQLite"
-                                                                      :postgresql "PostgreSQL"))
-                                         "getConnection" (fn [self] (tget self :conn))})
+  {"getDatabaseProductName" (fn [self]
+                              (case (vendor (tget self :conn))
+                                :sqlite "SQLite"
+                                :postgresql "PostgreSQL"))
+   "getConnection" (fn [self] (tget self :conn))})
 
 ;; --- java.sql.Connection -----------------------------------------------------
 ;; Transactions go through the same BEGIN / SAVEPOINT sequence the drivers already
@@ -374,74 +374,74 @@
                   (some (fn [[n s]] (when (= s l) n)) pg-levels))))
 
 (clojure.core/__register-class-methods! :jdbc/connection
-                                        {"createStatement"  (fn [self & _] (make-statement self))
+  {"createStatement"  (fn [self & _] (make-statement self))
    ;; the overloads differ only in how generated keys are asked for: an int is
    ;; RETURN_GENERATED_KEYS, an array of names asks for those columns
-                                         "prepareStatement" (fn [self sql & args]
-                                                              (let [a (first args)]
-                                                                (make-prepared self sql
-                                                                               (cond
-                                                                                 (nil? a) {}
-                                                                                 (number? a) (if (= 1 a) {:returning :all} {})
+   "prepareStatement" (fn [self sql & args]
+                        (let [a (first args)]
+                          (make-prepared self sql
+                                         (cond
+                                           (nil? a) {}
+                                           (number? a) (if (= 1 a) {:returning :all} {})
                                            ;; clojure.jdbc passes the column
                                            ;; names as a String[], which is not
                                            ;; sequential?
-                                                                                 (or (sequential? a) (.isArray (class a)))
-                                                                                 {:returning (vec a)}
-                                                                                 :else {}))))
+                                           (or (sequential? a) (.isArray (class a)))
+                                           {:returning (vec a)}
+                                           :else {}))))
 
-                                         "setAutoCommit" (fn [self v]
-                                                           (let [v (boolean v)]
-                                                             (when (not= v (tget self :autocommit))
-                                                               (if v
-                                                                 (when-not (tget self :closed) (exec! self "COMMIT"))
-                                                                 (exec! self "BEGIN"))
-                                                               (tput! self :autocommit v))
-                                                             nil))
-                                         "getAutoCommit" (fn [self] (tget self :autocommit))
+   "setAutoCommit" (fn [self v]
+                     (let [v (boolean v)]
+                       (when (not= v (tget self :autocommit))
+                         (if v
+                           (when-not (tget self :closed) (exec! self "COMMIT"))
+                           (exec! self "BEGIN"))
+                         (tput! self :autocommit v))
+                       nil))
+   "getAutoCommit" (fn [self] (tget self :autocommit))
 
-                                         "commit" (fn [self]
-                                                    (exec! self "COMMIT")
-                                                    (when-not (tget self :autocommit) (exec! self "BEGIN"))
-                                                    nil)
-                                         "rollback" (fn [self & [sp]]
-                                                      (if sp
-                                                        (exec! self (str "ROLLBACK TO SAVEPOINT " (tget sp :name)))
-                                                        (do (exec! self "ROLLBACK")
-                                                            (when-not (tget self :autocommit) (exec! self "BEGIN"))))
-                                                      nil)
+   "commit" (fn [self]
+              (exec! self "COMMIT")
+              (when-not (tget self :autocommit) (exec! self "BEGIN"))
+              nil)
+   "rollback" (fn [self & [sp]]
+                (if sp
+                  (exec! self (str "ROLLBACK TO SAVEPOINT " (tget sp :name)))
+                  (do (exec! self "ROLLBACK")
+                      (when-not (tget self :autocommit) (exec! self "BEGIN"))))
+                nil)
 
-                                         "setSavepoint" (fn [self & [nm]]
-                                                          (let [n (count (tget self :savepoints))
-                                                                name (or nm (str "jdbc_sp_" n))
-                                                                sp (tt :jdbc/savepoint)]
-                                                            (tput! sp :name name)
-                                                            (tput! self :savepoints (conj (tget self :savepoints) name))
-                                                            (exec! self (str "SAVEPOINT " name))
-                                                            sp))
-                                         "releaseSavepoint" (fn [self sp]
-                                                              (exec! self (str "RELEASE SAVEPOINT " (tget sp :name)))
-                                                              nil)
+   "setSavepoint" (fn [self & [nm]]
+                    (let [n (count (tget self :savepoints))
+                          name (or nm (str "jdbc_sp_" n))
+                          sp (tt :jdbc/savepoint)]
+                      (tput! sp :name name)
+                      (tput! self :savepoints (conj (tget self :savepoints) name))
+                      (exec! self (str "SAVEPOINT " name))
+                      sp))
+   "releaseSavepoint" (fn [self sp]
+                        (exec! self (str "RELEASE SAVEPOINT " (tget sp :name)))
+                        nil)
 
-                                         "setReadOnly" (fn [self v] (tput! self :readonly (boolean v)) nil)
-                                         "isReadOnly"  (fn [self] (tget self :readonly))
-                                         "setTransactionIsolation" (fn [self v] (set-isolation! self v) (tput! self :isolation v) nil)
-                                         "getTransactionIsolation" (fn [self] (get-isolation self))
-                                         "setSchema" (fn [self s]
-                                                       (when (and s (= :postgresql (vendor self)))
-                                                         (exec! self (str "SET search_path TO " s)))
-                                                       nil)
+   "setReadOnly" (fn [self v] (tput! self :readonly (boolean v)) nil)
+   "isReadOnly"  (fn [self] (tget self :readonly))
+   "setTransactionIsolation" (fn [self v] (set-isolation! self v) (tput! self :isolation v) nil)
+   "getTransactionIsolation" (fn [self] (get-isolation self))
+   "setSchema" (fn [self s]
+                 (when (and s (= :postgresql (vendor self)))
+                   (exec! self (str "SET search_path TO " s)))
+                 nil)
 
-                                         "getMetaData" (fn [self] (make-dbmeta self))
-                                         "isClosed" (fn [self] (tget self :closed))
-                                         "close" (fn [self]
-                                                   (when-not (tget self :closed)
-                                                     ((tget self :close-fn))
-                                                     (tput! self :closed true))
-                                                   nil)})
+   "getMetaData" (fn [self] (make-dbmeta self))
+   "isClosed" (fn [self] (tget self :closed))
+   "close" (fn [self]
+             (when-not (tget self :closed)
+               ((tget self :close-fn))
+               (tput! self :closed true))
+             nil)})
 
 (clojure.core/__register-class-methods! :jdbc/savepoint
-                                        {"getSavepointName" (fn [self] (tget self :name))})
+  {"getSavepointName" (fn [self] (tget self :name))})
 
 ;; --- instance? / catch -------------------------------------------------------
 ;; clojure.jdbc dispatches protocols on these classes and uses with-open, so the
@@ -461,12 +461,12 @@
 ;; wrapper answers instance? java.sql.Connection, which is how migratus picks its
 ;; Connection branch, and returning false here silently overruled it.
 (clojure.core/__register-instance-check!
- (fn [cn val]
-   (when-let [tag (get class-tags cn)]
+  (fn [cn val]
+    (when-let [tag (get class-tags cn)]
       ;; a PreparedStatement is a Statement too
-     (when (or (tagged? val tag)
-               (and (= cn "java.sql.Statement") (tagged? val :jdbc/prepared)))
-       true))))
+      (when (or (tagged? val tag)
+                (and (= cn "java.sql.Statement") (tagged? val :jdbc/prepared)))
+        true))))
 
 ;; Report the java.sql class name for (class x) and, more importantly, so a
 ;; protocol extended to java.sql.Connection dispatches on these values.
@@ -510,9 +510,9 @@
           [c])))
 
 (clojure.core/__register-class!
- (fn [x] (and (table? x) (contains? tag->class (tget x :jolt/type))))
- (fn [x] (get tag->class (tget x :jolt/type)))
- (fn [x] (shim-tags (get tag->class (tget x :jolt/type)))))
+  (fn [x] (and (table? x) (contains? tag->class (tget x :jolt/type))))
+  (fn [x] (get tag->class (tget x :jolt/type)))
+  (fn [x] (shim-tags (get tag->class (tget x :jolt/type)))))
 
 ;; --- connection construction -------------------------------------------------
 (defn- sqlite-connection [name]

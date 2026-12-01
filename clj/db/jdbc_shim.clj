@@ -267,30 +267,64 @@
 ;; whole row, which is what postgres' own driver gives for RETURN_GENERATED_KEYS;
 ;; a sequence of names asks for those columns. Only INSERT, UPDATE and DELETE take
 ;; a RETURNING, and a statement that already has one is left alone.
+(defn- first-statement-word
+  "The first of SELECT, INSERT, UPDATE, DELETE or REPLACE (upper-cased) found
+  at parenthesis depth 0 in sql, skipping quoted strings, quoted identifiers and
+  comments. Answers nil when there is none."
+  [sql]
+  (let [n (count sql)
+        kw #{"SELECT" "INSERT" "UPDATE" "DELETE" "REPLACE"}
+        skip-quoted (fn [i q]
+                      (loop [j (inc i)]
+                        (cond (>= j n) n
+                              (= \\ (nth sql j)) (recur (+ j 2))
+                              (= q (nth sql j)) (inc j)
+                              :else (recur (inc j)))))
+        word-char? (fn [c] (or (Character/isLetterOrDigit c) (= c \_) (= c \$)))]
+    (loop [i 0 depth 0]
+      (when (< i n)
+        (let [c (nth sql i)
+              nxt (when (< (inc i) n) (nth sql (inc i)))]
+          (cond
+            (and (= c \-) (= nxt \-)) (recur (let [j (str/index-of sql "\n" i)] (if j (inc j) n)) depth)
+            (and (= c \/) (= nxt \*)) (recur (let [j (str/index-of sql "*/" (+ i 2))] (if j (+ j 2) n)) depth)
+            (contains? #{\' \" \`} c) (recur (skip-quoted i c) depth)
+            (= c \() (recur (inc i) (inc depth))
+            (= c \)) (recur (inc i) (dec depth))
+            (word-char? c)
+            (let [j (loop [j i] (if (and (< j n) (word-char? (nth sql j))) (recur (inc j)) j))
+                  w (str/upper-case (subs sql i j))]
+              (if (and (zero? depth) (contains? kw w))
+                w
+                (recur j depth)))
+            :else (recur (inc i) depth)))))))
+
 (defn- dml-statement?
   "True when sql, after leading whitespace and -- or /* */ comments, starts with
-  INSERT, UPDATE or DELETE, or with WITH and holds one of those as a word (a
-  data-modifying CTE or WITH ... INSERT)."
+  INSERT, UPDATE or DELETE, or starts with WITH and the statement after its
+  CTEs (the first SELECT, INSERT, UPDATE, DELETE or REPLACE at depth 0) is an
+  INSERT, UPDATE or DELETE."
   [sql]
   (let [body (str/replace-first sql #"(?s)^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*" "")]
     (boolean
      (or (re-find #"(?i)^(INSERT|UPDATE|DELETE)\b" body)
          (and (re-find #"(?i)^WITH\b" body)
-              (re-find #"(?i)\b(INSERT|UPDATE|DELETE)\b" body))))))
+              (contains? #{"INSERT" "UPDATE" "DELETE"} (first-statement-word body)))))))
 
 (defn with-returning
   "sql with a RETURNING clause appended, or nil when none applies. `r` is true or
   :all for RETURNING *, or a seq of names for RETURNING a, b. A trailing ; and
   whitespace are dropped first. Leading comments are skipped, and a WITH
-  statement counts when it holds an INSERT, UPDATE or DELETE. Anything that is
+  statement counts when its main statement is an INSERT, UPDATE or DELETE.
+  RETURNING goes on a new line so a trailing -- comment cannot swallow it. Anything that is
   not an INSERT, UPDATE or DELETE, or that already says RETURNING, answers nil, as does any other `r`."
   [sql r]
   (when (and (dml-statement? sql)
              (not (re-find #"(?i)\bRETURNING\b" sql)))
     (let [base (str/trimr (str/replace sql #";\s*$" ""))]
       (cond
-        (or (true? r) (= :all r)) (str base " RETURNING *")
-        (sequential? r)           (str base " RETURNING " (str/join ", " (map name r)))
+        (or (true? r) (= :all r)) (str base "\nRETURNING *")
+        (sequential? r)           (str base "\nRETURNING " (str/join ", " (map name r)))
         :else                     nil))))
 
 (defn- returning-sql [self]

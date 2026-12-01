@@ -114,6 +114,12 @@
            (nj/execute-one! conn ["-- c\ninsert into ins (name) values (?)" "ed"] {:return-keys true}))
     (check "execute-one! :return-keys on WITH ... INSERT answers the row" {:id 6 :name "fy"}
            (nj/execute-one! conn ["with x as (select 'fy' as n) insert into ins (name) select n from x"] {:return-keys true}))
+    (check "with-returning leaves WITH ... SELECT FOR UPDATE, a 'delete' literal and a DELETE CTE alone" [nil nil nil]
+           [(shim/with-returning "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE" true)
+            (shim/with-returning "with x as (select 'delete' as k) select * from x" true)
+            (shim/with-returning "with d as (delete from t) select 1" true)])
+    (check "execute-one! :return-keys survives a trailing line comment" {:id 7 :name "gi"}
+           (nj/execute-one! conn ["insert into ins (name) values (?) -- note" "gi"] {:return-keys true}))
     (check "with-returning leaves a WITH ... SELECT alone" nil
            (shim/with-returning "with x as (select 1) select * from x" true))
     (check "execute! :return-keys on a select is not rewritten" [{:one 1}]
@@ -122,8 +128,8 @@
            (shim/with-returning "insert into t values (1) returning id" true))
     (check "with-returning skips a statement that is not INSERT, UPDATE or DELETE" [nil nil]
            [(shim/with-returning "select 1" true) (shim/with-returning "create table z (a int)" :all)])
-    (check "with-returning appends to DML, names and a trailing semicolon" ["insert into t values (1) RETURNING *"
-                                                                              "  UPDATE t SET a = 1 RETURNING a, b"]
+    (check "with-returning appends to DML, names and a trailing semicolon" ["insert into t values (1)\nRETURNING *"
+                                                                              "  UPDATE t SET a = 1\nRETURNING a, b"]
            [(shim/with-returning "insert into t values (1);  " true)
             (shim/with-returning "  UPDATE t SET a = 1" [:a :b])])
     (check "a non-DML statement prepared for generated keys gets no RETURNING" 1

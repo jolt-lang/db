@@ -8,6 +8,7 @@
             [next.jdbc.sql :as sql]
             [next.jdbc.sql.builder :as b]
             [jdbc.proto]
+            [db.jdbc-shim :as shim]
             [db.pg]
             [db.datasource :as ds]))
 
@@ -105,6 +106,82 @@
     (check "sql/insert! {:return-keys false} answers the update count"
            {:next.jdbc/update-count 1}
            (sql/insert! conn :ins {:name "bo"} {:return-keys false}))
+    (check "execute-one! :return-keys answers the row on sqlite" {:id 3 :name "cy"}
+           (nj/execute-one! conn ["insert into ins (name) values (?)" "cy"] {:return-keys true}))
+    (check "execute-one! :return-keys sees through a leading block comment" {:id 4 :name "di"}
+           (nj/execute-one! conn ["/* c */ insert into ins (name) values (?)" "di"] {:return-keys true}))
+    (check "execute-one! :return-keys sees through a leading line comment" {:id 5 :name "ed"}
+           (nj/execute-one! conn ["-- c\ninsert into ins (name) values (?)" "ed"] {:return-keys true}))
+    (check "execute-one! :return-keys on WITH ... INSERT answers the row" {:id 6 :name "fy"}
+           (nj/execute-one! conn ["with x as (select 'fy' as n) insert into ins (name) select n from x"] {:return-keys true}))
+    (check "with-returning leaves WITH ... SELECT FOR UPDATE, a 'delete' literal and a DELETE CTE alone" [nil nil nil]
+           [(shim/with-returning "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE" true)
+            (shim/with-returning "with x as (select 'delete' as k) select * from x" true)
+            (shim/with-returning "with d as (delete from t) select 1" true)])
+    (check "execute-one! :return-keys survives a trailing line comment" {:id 7 :name "gi"}
+           (nj/execute-one! conn ["insert into ins (name) values (?) -- note" "gi"] {:return-keys true}))
+    (check "with-returning cuts a trailing ; and line or block comment before RETURNING"
+           ["insert into t values (1)\nRETURNING *" "insert into t values (1)\nRETURNING *"]
+           [(shim/with-returning "insert into t values (1); -- note" true)
+            (shim/with-returning "insert into t values (1);  /* c */  " true)])
+    (check "with-returning answers nil when a statement follows the ;" nil
+           (shim/with-returning "insert into t values (1); select 2" true))
+    (check "with-returning ignores a ; inside a string" "insert into t values (';')\nRETURNING *"
+           (shim/with-returning "insert into t values (';')" true))
+    (check "execute-one! :return-keys survives ; and a trailing comment" {:id 8 :name "hu"}
+           (nj/execute-one! conn ["insert into ins (name) values (?); -- note" "hu"] {:return-keys true}))
+    (check "with-returning reads a backslash in '...' as a literal and '' as a continuation"
+           ["with x as (select '\\') insert into t select 1\nRETURNING *"
+            "with x as (select 'it''s') insert into t select 1\nRETURNING *"
+            "with x as (select E'\\'') insert into t select 1\nRETURNING *"]
+           [(shim/with-returning "with x as (select '\\') insert into t select 1" true)
+            (shim/with-returning "with x as (select 'it''s') insert into t select 1" true)
+            (shim/with-returning "with x as (select E'\\'') insert into t select 1" true)])
+    (check "with-returning leaves a WITH ... E'\\'' ... SELECT alone" nil
+           (shim/with-returning "with x as (select E'\\'') select 1" true))
+    (check "with-returning understands postgres dollar quotes"
+           ["insert into t values ($$ ; $$)\nRETURNING *"
+            "insert into t values ($$ ; $$)\nRETURNING *"
+            "insert into t values ($tag$ ; $tag$)\nRETURNING *"
+            "insert into t values ($1)\nRETURNING *"
+            "with x as (select $$'$$) insert into t select 1\nRETURNING *"]
+           [(shim/with-returning "insert into t values ($$ ; $$)" true)
+            (shim/with-returning "insert into t values ($$ ; $$); -- c" true)
+            (shim/with-returning "insert into t values ($tag$ ; $tag$)" true)
+            (shim/with-returning "insert into t values ($1)" true)
+            (shim/with-returning "with x as (select $$'$$) insert into t select 1" true)])
+    (check "with-returning sees the ; after a dollar quote holding a ' and answers nil" nil
+           (shim/with-returning "insert into t values ($$it's$$); select 2" true))
+    (check "with-returning answers nil for a second ; at the end" nil
+           (shim/with-returning "insert into t values (1);;" true))
+    (check "with-returning ignores a ; inside a block comment"
+           "insert into t values (1) /* ; */\nRETURNING *"
+           (shim/with-returning "insert into t values (1) /* ; */" true))
+    (check "with-returning: fooE'x' is no escape string, e'..' is, a backtick takes \\ literally"
+           ["with x as (select fooE'x\\') insert into t select 1\nRETURNING *"
+            "with x as (select e'a\\'b') insert into t select 1\nRETURNING *"
+            "with x as (select `a\\`) insert into t select 1\nRETURNING *"]
+           [(shim/with-returning "with x as (select fooE'x\\') insert into t select 1" true)
+            (shim/with-returning "with x as (select e'a\\'b') insert into t select 1" true)
+            (shim/with-returning "with x as (select `a\\`) insert into t select 1" true)])
+    (check "with-returning leaves a WITH ... SELECT alone" nil
+           (shim/with-returning "with x as (select 1) select * from x" true))
+    (check "execute! :return-keys on a select is not rewritten" [{:one 1}]
+           (nj/execute! conn ["select 1 as one"] {:return-keys true}))
+    (check "with-returning leaves a statement that already says RETURNING alone" nil
+           (shim/with-returning "insert into t values (1) returning id" true))
+    (check "with-returning skips a statement that is not INSERT, UPDATE or DELETE" [nil nil]
+           [(shim/with-returning "select 1" true) (shim/with-returning "create table z (a int)" :all)])
+    (check "with-returning appends to DML, names and a trailing semicolon" ["insert into t values (1)\nRETURNING *"
+                                                                              "  UPDATE t SET a = 1\nRETURNING a, b"]
+           [(shim/with-returning "insert into t values (1);  " true)
+            (shim/with-returning "  UPDATE t SET a = 1" [:a :b])])
+    (check "a non-DML statement prepared for generated keys gets no RETURNING" 1
+           (with-open [ps (.prepareStatement (jdbc.proto/connection (nj/conn-raw conn)) "select 1" 1)]
+             (.executeUpdate ps)
+             1))
+    (check "builder: MySQL offset without a limit" [" LIMIT 18446744073709551615 OFFSET ?" 5]
+           (#'b/pagination {:offset 5 ::b/dialect "MySQL"}))
     (check "execute! answers an update-count row for DML" [{:next.jdbc/update-count 1}]
            (nj/execute! conn ["insert into t (x) values (?)" 10]))
 
@@ -410,6 +487,15 @@
       (nj/execute! conn "drop table if exists nj_p")
       (nj/execute! conn "create table nj_p (id serial primary key, name text)")
       (doseq [n ["a" "b" "c"]] (sql/insert! conn :nj_p {:name n}))
+      (check "pg execute-one! :return-keys answers the row" {:id 4 :name "k"}
+             (nj/execute-one! conn ["insert into nj_p (name) values (?)" "k"] {:return-keys true}))
+      (nj/execute! conn ["delete from nj_p where name = ?" "k"])
+      (check "pg execute-one! :return-keys survives ; and a trailing comment" {:id 5 :name "m"}
+             (nj/execute-one! conn ["insert into nj_p (name) values ('m'); -- note"] {:return-keys true}))
+      (nj/execute! conn ["delete from nj_p where name = ?" "m"])
+      (check "pg execute-one! :return-keys survives a dollar-quoted ; and a trailing comment" {:id 6 :name "a;b"}
+             (nj/execute-one! conn ["insert into nj_p (name) values ($$a;b$$); -- note"] {:return-keys true}))
+      (nj/execute! conn ["delete from nj_p where name = ?" "a;b"])
       (check "pg sql/update! answers the update count" {:next.jdbc/update-count 1}
              (sql/update! conn :nj_p {:name "bb"} {:name "b"}))
       (check "pg sql/get-by-id" "bb" (:name (sql/get-by-id conn :nj_p 2)))

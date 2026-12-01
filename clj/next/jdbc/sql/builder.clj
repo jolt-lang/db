@@ -111,7 +111,12 @@
       (cond
         (and n offset) [" LIMIT ? OFFSET ?" n offset]
         n [" LIMIT ?" n]
-        offset [(if (= "SQLite" dialect) " LIMIT -1 OFFSET ?" " OFFSET ?") offset]
+        offset [(case dialect
+                  "SQLite" " LIMIT -1 OFFSET ?"
+                  ;; MySQL takes no OFFSET without a LIMIT; this is its documented max
+                  "MySQL"  " LIMIT 18446744073709551615 OFFSET ?"
+                  " OFFSET ?")
+                offset]
         :else [nil]))))
 
 (defn for-query

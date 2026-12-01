@@ -80,22 +80,88 @@
 (defn- vendor [conn] (tget conn :vendor))
 (defn- handle [conn] (tget conn :handle))
 
+;; --- driver registry ---------------------------------------------------------
+;; One atom, one source of truth: :order is the registration order (it breaks
+;; ties between uri prefixes) and :drivers maps the vendor keyword to the driver
+;; map. See register-driver! for the keys a driver map carries.
+(def ^:private registry (atom {:order [] :drivers {}}))
+
+(def ^:private required-driver-keys
+  [:uri-prefixes :vendor-names :connect :close :query-raw :update :execute-any
+   :execute-batch :max-params :product-name :isolation :returning?])
+
+(defn register-driver!
+  "Register the driver map `m` under `vendor-kw`. Registering a vendor again
+  replaces its entry and keeps its place in the order. Every name in
+  :class-names becomes findable by Class/forName. Returns nil.
+
+  Required keys: :uri-prefixes :vendor-names :connect :close :query-raw :update
+  :execute-any :execute-batch :max-params :product-name :isolation :returning?.
+  Optional keys: :class-names :read-only? :set-read-only! :set-schema!
+  :set-isolation! :get-isolation."
+  [vendor-kw m]
+  (let [missing (vec (remove #(contains? m %) required-driver-keys))]
+    (when (seq missing)
+      (throw (ex-info (str "driver " vendor-kw " is missing required keys: "
+                           (str/join " " missing))
+                      {:vendor vendor-kw :missing missing})))
+    (when-not (set? (:vendor-names m))
+      (throw (ex-info (str "driver " vendor-kw " :vendor-names must be a set of strings")
+                      {:vendor vendor-kw :vendor-names (:vendor-names m)}))))
+  (swap! registry
+         (fn [{:keys [order drivers]}]
+           {:order   (if (contains? drivers vendor-kw) order (conj order vendor-kw))
+            :drivers (assoc drivers vendor-kw m)}))
+  (doseq [n (:class-names m)]
+    (clojure.core/__register-class-statics! n {}))
+  nil)
+
+(defn driver-of
+  "The driver map registered for the vendor behind `conn`."
+  [conn]
+  (get (:drivers @registry) (vendor conn)))
+
+(defn returning?
+  "True when the connection's driver answers generated keys through RETURNING."
+  [conn]
+  (boolean (:returning? (driver-of conn))))
+
+(defn product-name
+  "The driver's product name, as getDatabaseProductName reports it."
+  [conn]
+  (:product-name (driver-of conn)))
+
+(defn- driver-for-uri
+  "[vendor-kw driver-map] of the first driver, in registration order, with a
+  prefix that `uri` starts with, or nil."
+  [uri]
+  (let [{:keys [order drivers]} @registry]
+    (some (fn [kw]
+            (let [m (get drivers kw)]
+              (when (some #(str/starts-with? uri %) (:uri-prefixes m))
+                [kw m])))
+          order)))
+
+(defn- driver-for-vendor
+  "[vendor-kw driver-map] of the driver that answers to `v`, a lower-case name."
+  [v]
+  (let [{:keys [order drivers]} @registry]
+    (some (fn [kw]
+            (let [m (get drivers kw)]
+              (when (contains? (:vendor-names m) v) [kw m])))
+          order)))
+
 (defn- run-query
   "Execute `sql` and return {:labels [...] :rows [[v ...]]}."
   [conn sql params]
   (sql-try
-    (case (vendor conn)
-      :sqlite     (sqlite/query-raw (handle conn) sql params)
-      :postgresql (pg/all-raw (handle conn) sql params))))
+    ((:query-raw (driver-of conn)) (handle conn) sql params)))
 
 (defn- run-update
   "Execute `sql` and return the number of rows it affected."
   [conn sql params]
   (sql-try
-    (case (vendor conn)
-      :sqlite     (do (sqlite/query-raw (handle conn) sql params)
-                      (sqlite/changes (handle conn)))
-      :postgresql (pg/exec (handle conn) sql params))))
+    ((:update (driver-of conn)) (handle conn) sql params)))
 
 (defn execute-any
   "Execute `sql` ONCE and report both faces: {:labels [...] :rows [[...]]
@@ -105,14 +171,7 @@
   to learn which kind it was."
   [conn sql params]
   (sql-try
-    (case (vendor conn)
-      :sqlite     (let [before (sqlite/total-changes (handle conn))
-                        {:keys [labels rows]} (sqlite/query-raw (handle conn) sql params)]
-                    {:labels labels :rows rows
-                     ;; a total-changes delta, not changes(): changes() reads
-                     ;; stale after DDL (it reports the last DML statement)
-                     :count (if (seq labels) 0 (- (sqlite/total-changes (handle conn)) before))})
-      :postgresql (pg/execute-any (handle conn) sql params))))
+    ((:execute-any (driver-of conn)) (handle conn) sql params)))
 
 (defn execute-batch
   "Run `sql` once per parameter group: compiled once, and on postgres
@@ -121,9 +180,7 @@
   BatchUpdateException, the class JDBC raises for a batch."
   [conn sql groups]
   (try
-    (case (vendor conn)
-      :sqlite     (sqlite/execute-batch (handle conn) sql groups)
-      :postgresql (pg/execute-batch (handle conn) sql groups))
+    ((:execute-batch (driver-of conn)) (handle conn) sql groups)
     (catch Exception e
       (if (:jdbc/sql-error (ex-data e))
         (throw (jolt.host/throwable "java.sql.BatchUpdateException" (str (ex-message e))))
@@ -132,9 +189,7 @@
 (defn max-params
   "The most ? parameters one statement may carry on this connection."
   [conn]
-  (case (vendor conn)
-    :sqlite     (sqlite/max-params (handle conn))
-    :postgresql (pg/max-params (handle conn))))
+  ((:max-params (driver-of conn)) (handle conn)))
 
 ;; --- java.sql.ResultSetMetaData ----------------------------------------------
 (defn- make-rsmeta [labels]
@@ -208,18 +263,141 @@
   (let [n (tget self :max-rows)]
     {:labels labels :rows (if (and n (pos? n)) (vec (take n rows)) rows)}))
 
-;; RETURNING is how the generated keys come back, since neither driver has a
-;; JDBC-style generated-keys channel. :all / true asks for the whole row, which is
-;; what postgres' own driver gives for RETURN_GENERATED_KEYS; a sequence of names
-;; asks for those columns.
-(defn- returning-sql [self]
-  (let [r (tget self :returning)
-        sql (str/trimr (str/replace (tget self :sql) #";\s*$" ""))]
+(defn- skip-quoted
+  "The index after the quoted run in sql that opens at i with quote character q.
+  A doubled quote continues the run and a backslash is an ordinary character,
+  the way PostgreSQL (standard_conforming_strings) and SQLite read it. The
+  exception is a PostgreSQL escape string, a ' right after an E or e that is not
+  the tail of a longer word, where a backslash escapes the next character."
+  [sql i q]
+  (let [n (count sql)
+        word-char? (fn [c] (or (Character/isLetterOrDigit c) (= c \_) (= c \$)))
+        escape? (and (= q \') (pos? i) (contains? #{\E \e} (nth sql (dec i)))
+                     (or (< i 2) (not (word-char? (nth sql (- i 2))))))]
+    (loop [j (inc i)]
+      (cond (>= j n) n
+            (and escape? (= \\ (nth sql j))) (recur (+ j 2))
+            (= q (nth sql j)) (if (and (< (inc j) n) (= q (nth sql (inc j))))
+                                (recur (+ j 2))
+                                (inc j))
+            :else (recur (inc j))))))
+
+(defn- skip-comment
+  "The index after the -- or /* */ comment that opens at i in sql, or nil when
+  none opens there."
+  [sql i]
+  (let [n (count sql)
+        c (nth sql i)
+        nxt (when (< (inc i) n) (nth sql (inc i)))]
     (cond
-      (or (true? r) (= :all r)) (str sql " RETURNING *")
-      (sequential? r)           (str sql " RETURNING "
-                                     (str/join ", " (map name r)))
-      :else                     nil)))
+      (and (= c \-) (= nxt \-)) (let [j (str/index-of sql "\n" i)] (if j (inc j) n))
+      (and (= c \/) (= nxt \*)) (let [j (str/index-of sql "*/" (+ i 2))] (if j (+ j 2) n))
+      :else nil)))
+
+(defn- skip-opaque
+  "The index after the comment or postgres dollar-quoted body that opens at i in
+  sql, or nil when neither does. A $1 parameter is not a dollar quote."
+  [sql i]
+  (or (skip-comment sql i)
+      (when (and (= \$ (nth sql i)) (pg/token-start? sql i))
+        (when-let [taglen (pg/dollar-tag-len sql (count sql) i)]
+          (pg/skip-dollar-quoted sql (count sql) i taglen)))))
+
+(defn- first-statement-word
+  "The first of SELECT, INSERT, UPDATE, DELETE or REPLACE (upper-cased) found
+  at parenthesis depth 0 in sql, skipping quoted strings, quoted identifiers,
+  dollar-quoted bodies and comments. Answers nil when there is none."
+  [sql]
+  (let [n (count sql)
+        kw #{"SELECT" "INSERT" "UPDATE" "DELETE" "REPLACE"}
+        word-char? (fn [c] (or (Character/isLetterOrDigit c) (= c \_) (= c \$)))]
+    (loop [i 0 depth 0]
+      (when (< i n)
+        (let [c (nth sql i)
+              skipped (skip-opaque sql i)]
+          (cond
+            skipped (recur skipped depth)
+            (contains? #{\' \" \`} c) (recur (skip-quoted sql i c) depth)
+            (= c \() (recur (inc i) (inc depth))
+            (= c \)) (recur (inc i) (dec depth))
+            (word-char? c)
+            (let [j (loop [j i] (if (and (< j n) (word-char? (nth sql j))) (recur (inc j)) j))
+                  w (str/upper-case (subs sql i j))]
+              (if (and (zero? depth) (contains? kw w))
+                w
+                (recur j depth)))
+            :else (recur (inc i) depth)))))))
+
+(defn- first-semicolon
+  "The index of the first ; in sql outside quoted strings, quoted identifiers,
+  dollar-quoted bodies and comments, or nil."
+  [sql]
+  (let [n (count sql)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (nth sql i)
+              skipped (skip-opaque sql i)]
+          (cond
+            skipped (recur skipped)
+            (contains? #{\' \" \`} c) (recur (skip-quoted sql i c))
+            (= c \;) i
+            :else (recur (inc i))))))))
+
+(defn- only-blank-after?
+  "True when sql from index i holds nothing but whitespace and comments."
+  [sql i]
+  (let [n (count sql)]
+    (loop [i i]
+      (if (>= i n)
+        true
+        (if-let [j (skip-comment sql i)]
+          (recur j)
+          (if (Character/isWhitespace (nth sql i)) (recur (inc i)) false))))))
+
+(defn- dml-statement?
+  "True when sql, after leading whitespace and -- or /* */ comments, starts with
+  INSERT, UPDATE or DELETE, or starts with WITH and the statement after its
+  CTEs (the first SELECT, INSERT, UPDATE, DELETE or REPLACE at depth 0) is an
+  INSERT, UPDATE or DELETE."
+  [sql]
+  (let [body (str/replace-first sql #"(?s)^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*" "")]
+    (boolean
+     (or (re-find #"(?i)^(INSERT|UPDATE|DELETE)\b" body)
+         (and (re-find #"(?i)^WITH\b" body)
+              (contains? #{"INSERT" "UPDATE" "DELETE"} (first-statement-word body)))))))
+
+;; RETURNING is how the generated keys come back on a driver that has the clause,
+;; since neither has a JDBC-style generated-keys channel. :all / true asks for the
+;; whole row, which is what postgres' own driver gives for RETURN_GENERATED_KEYS;
+;; a sequence of names asks for those columns. Only INSERT, UPDATE and DELETE take
+;; a RETURNING, and a statement that already has one is left alone.
+(defn with-returning
+  "sql with a RETURNING clause appended, or nil when none applies. `r` is true or
+  :all for RETURNING *, or a seq of names for RETURNING a, b. The first ; outside
+  quotes and comments is cut along with any whitespace and comments after it, and
+  a statement with anything else after that ; answers nil. Leading comments are
+  skipped, and a WITH statement counts when its main statement is an INSERT,
+  UPDATE or DELETE. RETURNING goes on a new line so a trailing -- comment cannot
+  swallow it. Anything that is not an INSERT, UPDATE or DELETE, or that already
+  says RETURNING, answers nil, as does any other `r`."
+  [sql r]
+  (when (and (dml-statement? sql)
+             (not (re-find #"(?i)\bRETURNING\b" sql)))
+    (let [semi (first-semicolon sql)]
+      (when (or (nil? semi) (only-blank-after? sql (inc semi)))
+        (let [base (str/trimr (if semi (subs sql 0 semi) sql))]
+          (cond
+            (or (true? r) (= :all r)) (str base "\nRETURNING *")
+            (sequential? r)           (str base "\nRETURNING " (str/join ", " (map name r)))
+            :else                     nil))))))
+
+(defn- returning-sql [self]
+  (with-returning (tget self :sql) (tget self :returning)))
+
+;; A driver without RETURNING reports the last generated id, the way Connector/J
+;; does: one GENERATED_KEY column, and no row when there was no id.
+(defn- insert-id-keys [id]
+  {:labels ["GENERATED_KEY"] :rows (if (and id (pos? id)) [[id]] [])})
 
 (clojure.core/__register-class-methods! :jdbc/prepared
   {"setObject" (fn [self i v] (tput! self :params (assoc (tget self :params) i v)) nil)
@@ -234,12 +412,22 @@
    "executeUpdate" (fn [self]
                      (let [conn (tget self :conn)
                            params (param-vec self)]
-                       (if-let [rsql (returning-sql self)]
+                       (cond
+                         (and (tget self :returning) (not (returning? conn)))
+                         ;; no RETURNING on this driver: run it once and keep the
+                         ;; insert id for getGeneratedKeys
+                         (let [res (execute-any conn (tget self :sql) params)]
+                           (tput! self :keys (insert-id-keys (:insert-id res)))
+                           (:count res))
+
+                         (returning-sql self)
                          ;; run it as a query so the RETURNING rows can be handed
                          ;; back from getGeneratedKeys, and report the row count
-                         (let [res (run-query conn rsql params)]
+                         (let [res (run-query conn (returning-sql self) params)]
                            (tput! self :keys res)
                            (count (:rows res)))
+
+                         :else
                          (do (tput! self :keys nil)
                              (run-update conn (tget self :sql) params)))))
 
@@ -257,13 +445,20 @@
    ;; the RETURNING rows of every group come back from getGeneratedKeys, as
    ;; they do from a JVM driver after a batch.
    "executeBatch" (fn [self]
-                    (let [rsql (returning-sql self)
-                          res (execute-batch (tget self :conn) (or rsql (tget self :sql))
+                    (let [conn (tget self :conn)
+                          plain? (and (tget self :returning) (not (returning? conn)))
+                          rsql (when-not plain? (returning-sql self))
+                          res (execute-batch conn (or rsql (tget self :sql))
                                              (tget self :batch))]
                       (tput! self :batch [])
-                      (tput! self :keys (when rsql
-                                          {:labels (or (:labels (first res)) [])
-                                           :rows (into [] (mapcat :rows) res)}))
+                      (tput! self :keys
+                             (cond
+                               plain? {:labels ["GENERATED_KEY"]
+                                       :rows (into [] (comp (keep :insert-id) (filter pos?)
+                                                            (map vector))
+                                                   res)}
+                               rsql   {:labels (or (:labels (first res)) [])
+                                       :rows (into [] (mapcat :rows) res)}))
                       (mapv :count res)))
 
    "setQueryTimeout" (fn [self _] nil)
@@ -313,65 +508,53 @@
   (let [t (tt :jdbc/dbmeta)] (tput! t :conn conn) t))
 
 (clojure.core/__register-class-methods! :jdbc/dbmeta
-  {"getDatabaseProductName" (fn [self]
-                              (case (vendor (tget self :conn))
-                                :sqlite "SQLite"
-                                :postgresql "PostgreSQL"))
+  {"getDatabaseProductName" (fn [self] (product-name (tget self :conn)))
    "getConnection" (fn [self] (tget self :conn))})
 
 ;; --- java.sql.Connection -----------------------------------------------------
 ;; Transactions go through the same BEGIN / SAVEPOINT sequence the drivers already
 ;; understand. Autocommit off means a transaction is open, so BEGIN is issued on
 ;; the transition rather than eagerly.
-(defn- make-connection [vendor handle close-fn]
+(defn- make-connection [vendor m handle]
   (let [t (tt :jdbc/connection)]
     (tput! t :vendor vendor)
     (tput! t :handle handle)
-    (tput! t :close-fn close-fn)
+    (tput! t :close-fn (fn [] ((:close m) handle)))
     (tput! t :autocommit true)
-    (tput! t :readonly false)
+    (tput! t :readonly (boolean (when-let [f (:read-only? m)] (f handle))))
     ;; The isolation a connection reports before anyone sets one is the driver's,
     ;; not a constant: sqlite serializes by nature and its JDBC driver answers
-    ;; SERIALIZABLE. postgres is asked instead (get-isolation), so its 2 here
-    ;; is never read. Reporting 2 for both told a caller sqlite was weaker than it is.
-    (tput! t :isolation (if (= vendor :sqlite) 8 2))
+    ;; SERIALIZABLE, while postgres starts at READ_COMMITTED like other MVCC
+    ;; engines. Reporting 2 for both told a caller sqlite was weaker than it is.
+    ;; A driver with a :get-isolation hook is asked instead, so this is only its
+    ;; fallback.
+    (tput! t :isolation (:isolation m))
     (tput! t :savepoints [])
     (tput! t :closed false)
     t))
 
 (defn- exec! [conn sql] (run-update conn sql []))
 
-(def ^:private pg-levels
+(def ^:private iso-levels
   {1 "READ UNCOMMITTED" 2 "READ COMMITTED" 4 "REPEATABLE READ" 8 "SERIALIZABLE"})
 
 (defn- set-isolation!
-  "Send the level to the server. postgres takes all four: SET TRANSACTION covers
-  a transaction the shim already opened (and fails, as pgjdbc does, once it has
-  run a query), and the session form carries the level to later transactions.
-  sqlite has only SERIALIZABLE and READ UNCOMMITTED, so like its JDBC driver it
-  runs READ COMMITTED and REPEATABLE READ as SERIALIZABLE, which JDBC allows."
+  "Refuse a level outside the four JDBC ones, then hand it to the driver's
+  :set-isolation! hook, if it has one, with whether a transaction is open. A
+  driver without the hook only records the level."
   [conn level]
-  (case (vendor conn)
-    :sqlite
-    (case level
-      (2 4 8) (exec! conn "PRAGMA read_uncommitted = false")
-      1       (exec! conn "PRAGMA read_uncommitted = true")
-      (sql-error (str "Unsupported transaction isolation level: " level)))
-    :postgresql
-    (if-let [l (pg-levels level)]
-      (do (when-not (tget conn :autocommit)
-            (exec! conn (str "SET TRANSACTION ISOLATION LEVEL " l)))
-          (exec! conn (str "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " l)))
-      (sql-error (str "Unsupported transaction isolation level: " level)))))
+  (when-not (iso-levels level)
+    (sql-error (str "Unsupported transaction isolation level: " level)))
+  (when-let [f (:set-isolation! (driver-of conn))]
+    (sql-try (f (handle conn) level (not (tget conn :autocommit))))))
 
 (defn- get-isolation
-  "postgres is asked, so a server-configured default reads back correctly."
+  "The driver's :get-isolation hook when it has one, so a server-configured
+  default reads back correctly; otherwise the last level set."
   [conn]
-  (case (vendor conn)
-    :sqlite     (tget conn :isolation)
-    :postgresql (let [l (-> (run-query conn "SHOW transaction_isolation" []) :rows ffirst
-                            str/upper-case)]
-                  (some (fn [[n s]] (when (= s l) n)) pg-levels))))
+  (if-let [f (:get-isolation (driver-of conn))]
+    (sql-try (f (handle conn)))
+    (tget conn :isolation)))
 
 (clojure.core/__register-class-methods! :jdbc/connection
   {"createStatement"  (fn [self & _] (make-statement self))
@@ -423,13 +606,19 @@
                         (exec! self (str "RELEASE SAVEPOINT " (tget sp :name)))
                         nil)
 
-   "setReadOnly" (fn [self v] (tput! self :readonly (boolean v)) nil)
+   ;; the driver may refuse (a read-only server session it cannot leave); the
+   ;; flag only changes once the hook has accepted
+   "setReadOnly" (fn [self v]
+                   (when-let [f (:set-read-only! (driver-of self))]
+                     (sql-try (f (handle self) (boolean v))))
+                   (tput! self :readonly (boolean v))
+                   nil)
    "isReadOnly"  (fn [self] (tget self :readonly))
    "setTransactionIsolation" (fn [self v] (set-isolation! self v) (tput! self :isolation v) nil)
    "getTransactionIsolation" (fn [self] (get-isolation self))
    "setSchema" (fn [self s]
-                 (when (and s (= :postgresql (vendor self)))
-                   (exec! self (str "SET search_path TO " s)))
+                 (when-let [f (and s (:set-schema! (driver-of self)))]
+                   (sql-try (f (handle self) s)))
                  nil)
 
    "getMetaData" (fn [self] (make-dbmeta self))
@@ -515,14 +704,39 @@
   (fn [x] (shim-tags (get tag->class (tget x :jolt/type)))))
 
 ;; --- connection construction -------------------------------------------------
-(defn- sqlite-connection [name]
-  (let [h (sqlite/open name)]
-    (sqlite/query-raw h "PRAGMA foreign_keys=1;" [])
-    (make-connection :sqlite h (fn [] (sqlite/close h)))))
+(defn- pct-encode
+  "Percent-encode s as UTF-8 for a uri's userinfo: RFC 3986 unreserved
+  characters pass, every other byte becomes %XX. (URLEncoder would turn a space
+  into +, which a uri's userinfo does not read as a space.)"
+  [s]
+  (apply str
+         (map (fn [b]
+                (let [b (bit-and b 0xFF)
+                      c (char b)]
+                  (if (or (<= 65 b 90) (<= 97 b 122) (<= 48 b 57) (#{\- \. \_ \~} c))
+                    c
+                    (format "%%%02X" b))))
+              (.getBytes (str s) "UTF-8"))))
 
-(defn- pg-connection [uri]
-  (let [h (pg/connect uri)]
-    (make-connection :postgresql h (fn [] (pg/close h)))))
+(defn- pct-decode
+  "Percent-decode s as UTF-8. `+` stays a plus, and a malformed escape is kept
+  as written."
+  [s]
+  (if-not (str/includes? s "%")
+    s
+    (let [bs (.getBytes ^String s "UTF-8")
+          n (alength bs)
+          out (java.io.ByteArrayOutputStream.)
+          hex (fn [b] (let [d (Character/digit (char (bit-and b 0xFF)) 16)] (when (<= 0 d) d)))]
+      (loop [i 0]
+        (when (< i n)
+          (let [b (aget bs i)
+                h (when (and (= b 37) (< (+ i 2) n)) (hex (aget bs (+ i 1))))
+                l (when h (hex (aget bs (+ i 2))))]
+            (if (and h l)
+              (do (.write out (int (+ (* 16 h) l))) (recur (+ i 3)))
+              (do (.write out (int (bit-and b 0xFF))) (recur (inc i)))))))
+      (String. (.toByteArray out) "UTF-8"))))
 
 (defn- pg-uri [{:keys [subname host port user password dbname] :as spec}]
   (let [;; subname is JDBC's //host:port/db
@@ -536,10 +750,11 @@
                  (into {} (map (fn [kv]
                                  (let [[k v] (str/split kv #"=" 2)] [k v]))
                                (str/split qs #"&"))))
-        user (or user (get params "user"))
-        password (or password (get params "password"))]
+        ;; map :user and :password are raw, but a query value is uri-encoded
+        user (or user (some-> (get params "user") pct-decode))
+        password (or password (some-> (get params "password") pct-decode))]
     (str "postgres://"
-         (when user (str user (when password (str ":" password)) "@"))
+         (when user (str (pct-encode user) (when password (str ":" (pct-encode password))) "@"))
          (if (str/blank? hostport) (str (or host "127.0.0.1")
                                         (when port (str ":" port)))
              hostport)
@@ -556,6 +771,83 @@
       nm
       (if (str/starts-with? n "//") (subs n 2) n))))
 
+;; --- the built-in drivers ----------------------------------------------------
+(register-driver!
+ :sqlite
+ {:uri-prefixes  ["sqlite:"]
+  :vendor-names  #{"sqlite" "sqlite3"}
+  :class-names   ["org.sqlite.JDBC"]
+  :product-name  "SQLite"
+  ;; sqlite serializes by nature and its JDBC driver answers SERIALIZABLE
+  :isolation     8
+  :returning?    true
+  ;; a uri string (the "sqlite:" prefix comes off) or a dbspec map
+  :connect       (fn [spec]
+                   (let [h (sqlite/open (if (string? spec)
+                                          (if (str/starts-with? spec "sqlite:") (subs spec 7) spec)
+                                          (sqlite-name (or (:subname spec) (:name spec)))))]
+                     (sqlite/query-raw h "PRAGMA foreign_keys=1;" [])
+                     h))
+  :close         (fn [h] (sqlite/close h))
+  :query-raw     (fn [h sql params] (sqlite/query-raw h sql params))
+  :update        (fn [h sql params]
+                   (sqlite/query-raw h sql params)
+                   (sqlite/changes h))
+  :execute-any   (fn [h sql params]
+                   (let [before (sqlite/total-changes h)
+                         {:keys [labels rows]} (sqlite/query-raw h sql params)]
+                     {:labels labels :rows rows
+                      ;; a total-changes delta, not changes(): changes() reads
+                      ;; stale after DDL (it reports the last DML statement)
+                      :count (if (seq labels) 0 (- (sqlite/total-changes h) before))}))
+  :execute-batch (fn [h sql groups] (sqlite/execute-batch h sql groups))
+  :max-params    (fn [h] (sqlite/max-params h))
+  ;; sqlite has only SERIALIZABLE and READ UNCOMMITTED, so like its JDBC driver
+  ;; it runs READ COMMITTED and REPEATABLE READ as SERIALIZABLE, which JDBC
+  ;; allows, and reports back the level it was given
+  :set-isolation! (fn [h level _]
+                    (sqlite/query-raw h (if (= 1 level)
+                                          "PRAGMA read_uncommitted = true"
+                                          "PRAGMA read_uncommitted = false")
+                                      [])
+                    nil)})
+
+(register-driver!
+ :postgresql
+ {:uri-prefixes  ["postgres"]
+  :vendor-names  #{"postgresql" "postgres" "pgsql"}
+  :class-names   ["org.postgresql.Driver"]
+  :product-name  "PostgreSQL"
+  ;; postgres starts at READ_COMMITTED like other MVCC engines
+  :isolation     2
+  :returning?    true
+  ;; a uri string goes straight to libpq, a dbspec map is turned into one
+  :connect       (fn [spec] (pg/connect (if (string? spec) spec (pg-uri spec))))
+  :close         (fn [h] (pg/close h))
+  :query-raw     (fn [h sql params] (pg/all-raw h sql params))
+  :update        (fn [h sql params] (pg/exec h sql params))
+  :execute-any   (fn [h sql params] (pg/execute-any h sql params))
+  :execute-batch (fn [h sql groups] (pg/execute-batch h sql groups))
+  :max-params    (fn [h] (pg/max-params h))
+  :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)
+  ;; SET TRANSACTION covers a transaction the shim already opened (and fails,
+  ;; as pgjdbc does, once it has run a query), and the session form carries the
+  ;; level to later transactions
+  :set-isolation! (fn [h level in-tx?]
+                    (let [l (iso-levels level)]
+                      (when in-tx?
+                        (pg/exec h (str "SET TRANSACTION ISOLATION LEVEL " l) []))
+                      (pg/exec h (str "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL " l) [])
+                      nil))
+  ;; asked, as pgjdbc does, so a server-configured default reads back correctly
+  :get-isolation (fn [h]
+                   (let [l (-> (pg/all-raw h "SHOW transaction_isolation" []) :rows ffirst
+                               str/upper-case)]
+                     (some (fn [[n s]] (when (= s l) n)) iso-levels)))})
+
+(defn- open-connection [[kw m] spec]
+  (make-connection kw m (sql-try ((:connect m) spec))))
+
 (defn connection
   "Open a java.sql.Connection shim for a clojure.jdbc dbspec. Recognises the
   classic :subprotocol/:subname form, the pretty :vendor/:name form, and a uri
@@ -565,20 +857,27 @@
     (tagged? spec :jdbc/connection) spec
 
     (string? spec)
-    (let [s spec]
-      (cond
-        (str/starts-with? s "postgres") (pg-connection s)
-        (str/starts-with? s "sqlite:")  (sqlite-connection (subs s 7))
-        :else                           (sqlite-connection s)))
+    (let [s (if (str/starts-with? spec "jdbc:") (subs spec 5) spec)]
+      (if-let [d (driver-for-uri s)]
+        (open-connection d s)
+        ;; no driver claims the string, so it is a sqlite path as it always was,
+        ;; and the whole string is the path. A <scheme>:// string for any other
+        ;; scheme is a uri for a driver that was never required, and it may hold
+        ;; a password, so only the scheme is named.
+        (let [scheme (second (re-find #"^([A-Za-z][A-Za-z0-9+.-]*)://" s))]
+          (when (and scheme (not (#{"sqlite" "file"} (str/lower-case scheme))))
+            (sql-error (str "no driver registered for " scheme
+                            ":; require its driver namespace")))
+          (if-let [m (get (:drivers @registry) :sqlite)]
+            (open-connection [:sqlite m] spec)
+            (sql-error "no driver claims this connection string and sqlite is not registered")))))
 
     (map? spec)
-    (let [v (or (:subprotocol spec) (:vendor spec))
+    (let [v (or (:subprotocol spec) (:vendor spec) (:dbtype spec))
           v (str/lower-case (str v))]
-      (cond
-        (contains? #{"postgresql" "postgres" "pgsql"} v) (pg-connection (pg-uri spec))
-        (contains? #{"sqlite" "sqlite3"} v)
-        (sqlite-connection (sqlite-name (or (:subname spec) (:name spec))))
-        :else (sql-error (str "unsupported vendor for this driver: " v))))
+      (if-let [d (driver-for-vendor v)]
+        (open-connection d spec)
+        (sql-error (str "unsupported vendor for this driver: " v))))
 
     :else (sql-error (str "invalid dbspec: " (pr-str spec)))))
 
@@ -615,12 +914,10 @@
   (clojure.core/__register-class-statics! "java.sql.DriverManager" statics)
   (clojure.core/__register-class-statics! "DriverManager" statics))
 
-;; A dbspec may name its driver — {:classname "org.sqlite.JDBC"} — and
-;; clojure.jdbc does (Class/forName classname) before opening the connection. On
-;; the JVM that load is what registers the driver with DriverManager; here these
-;; drivers are already registered above, so the class only has to be FINDABLE.
-;; Registering the two names with no members is what makes Class/forName resolve
-;; them instead of throwing ClassNotFoundException — and a driver jolt does NOT
-;; back still throws, which is the answer a caller wants.
-(clojure.core/__register-class-statics! "org.sqlite.JDBC" {})
-(clojure.core/__register-class-statics! "org.postgresql.Driver" {})
+;; A dbspec may name its driver, {:classname "org.sqlite.JDBC"}, and clojure.jdbc
+;; does (Class/forName classname) before opening the connection. On the JVM that
+;; load is what registers the driver with DriverManager. Here the drivers are
+;; registered with register-driver!, which makes every name in :class-names
+;; findable, so Class/forName resolves it instead of throwing
+;; ClassNotFoundException. A driver nobody registered still throws, which is the
+;; answer a caller wants.

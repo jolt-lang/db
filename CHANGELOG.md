@@ -1,0 +1,47 @@
+# Changelog
+
+## Unreleased
+
+- `setTransactionIsolation` reaches the database. On PostgreSQL the level is
+  sent with `SET TRANSACTION` (inside a transaction) and `SET SESSION
+  CHARACTERISTICS`, and `getTransactionIsolation` asks the server. On SQLite
+  READ UNCOMMITTED sets `PRAGMA read_uncommitted`, and READ COMMITTED and
+  REPEATABLE READ run as SERIALIZABLE, as the xerial driver does. A level
+  outside the four throws `SQLException`. Drivers plug in through the optional
+  `:set-isolation!` and `:get-isolation` registry keys.
+- **Behaviour change:** a driver's connect failure (`{:jdbc/sql-error true}`)
+  now reaches the caller as `java.sql.SQLException`, as every other driver call
+  already does. This applies to SQLite and PostgreSQL too, so a caller that
+  caught the driver's own exception type on connect has to catch
+  `SQLException`.
+- **Behaviour change:** `next.jdbc/execute!` and `execute-one!` honour
+  `:return-keys`, so on postgres and SQLite `:return-keys true` on INSERT, UPDATE or DELETE
+  answers the row, where it used to answer the update count.
+- next.jdbc map specs now carry `:read-only`, `:isolation-level` and `:schema`
+  through to clojure.jdbc, so `setReadOnly`, `setTransactionIsolation` and
+  `setSchema` are applied. On PostgreSQL `setSchema` sends `SET search_path`.
+- A connection string for a scheme nobody registered (`mysql://...` without
+  its driver required) is refused with a message that names only the scheme,
+  where it used to fall through to SQLite and echo the whole string. The
+  PostgreSQL uri built from a map percent-encodes the user and password, and a
+  `RETURNING` is kept for statements led by a comment or by `WITH ... INSERT`.
+- Drivers registered with `:returning? false` can report an `:insert-id` from
+  `:execute-any` and `:execute-batch`. Their generated keys are
+  `{:GENERATED_KEY n}` through `execute!`, `execute-one!`, `execute-batch!`
+  and `insert!`, and a prepared statement's `getGeneratedKeys`.
+- `db.jdbc-shim/with-returning` is public. A statement that is not an INSERT,
+  UPDATE or DELETE no longer gets RETURNING appended when it is prepared for
+  generated keys. A `; -- comment` after the statement is cut before `RETURNING`
+  goes on, and a statement with a second one after the `;` is left alone.
+  Inside `'...'`, `"..."` and backticks a backslash is a literal and a doubled
+  quote continues the string, except in a PostgreSQL `E'...'` string. A
+  `$tag$ ... $tag$` body is skipped whole, and a `$1` parameter is not one.
+- The `"MySQL"` dialect writes an offset without a limit as
+  `LIMIT 18446744073709551615 OFFSET ?`.
+- Vendor dispatch in `db.jdbc-shim` now goes through `register-driver!`, so a
+  driver in another library can plug in. SQLite and PostgreSQL are registered
+  through it, and nothing changes for them. `driver-of`, `returning?` and
+  `product-name` read the registry.
+- `next.jdbc` keeps `:host`, `:port`, `:user`, `:password` and other keys from
+  a `{:dbtype ...}` spec, so postgres works with a next.jdbc-style map, not
+  only a URI.

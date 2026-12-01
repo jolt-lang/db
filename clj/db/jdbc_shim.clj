@@ -267,13 +267,25 @@
 ;; whole row, which is what postgres' own driver gives for RETURN_GENERATED_KEYS;
 ;; a sequence of names asks for those columns. Only INSERT, UPDATE and DELETE take
 ;; a RETURNING, and a statement that already has one is left alone.
+(defn- dml-statement?
+  "True when sql, after leading whitespace and -- or /* */ comments, starts with
+  INSERT, UPDATE or DELETE, or with WITH and holds one of those as a word (a
+  data-modifying CTE or WITH ... INSERT)."
+  [sql]
+  (let [body (str/replace-first sql #"(?s)^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*" "")]
+    (boolean
+     (or (re-find #"(?i)^(INSERT|UPDATE|DELETE)\b" body)
+         (and (re-find #"(?i)^WITH\b" body)
+              (re-find #"(?i)\b(INSERT|UPDATE|DELETE)\b" body))))))
+
 (defn with-returning
   "sql with a RETURNING clause appended, or nil when none applies. `r` is true or
   :all for RETURNING *, or a seq of names for RETURNING a, b. A trailing ; and
-  whitespace are dropped first. Anything that is not an INSERT, UPDATE or DELETE,
-  or that already says RETURNING, answers nil, as does any other `r`."
+  whitespace are dropped first. Leading comments are skipped, and a WITH
+  statement counts when it holds an INSERT, UPDATE or DELETE. Anything that is
+  not an INSERT, UPDATE or DELETE, or that already says RETURNING, answers nil, as does any other `r`."
   [sql r]
-  (when (and (re-find #"(?i)^\s*(INSERT|UPDATE|DELETE)\b" sql)
+  (when (and (dml-statement? sql)
              (not (re-find #"(?i)\bRETURNING\b" sql)))
     (let [base (str/trimr (str/replace sql #";\s*$" ""))]
       (cond

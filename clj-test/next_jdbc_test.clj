@@ -108,6 +108,14 @@
            (sql/insert! conn :ins {:name "bo"} {:return-keys false}))
     (check "execute-one! :return-keys answers the row on sqlite" {:id 3 :name "cy"}
            (nj/execute-one! conn ["insert into ins (name) values (?)" "cy"] {:return-keys true}))
+    (check "execute-one! :return-keys sees through a leading block comment" {:id 4 :name "di"}
+           (nj/execute-one! conn ["/* c */ insert into ins (name) values (?)" "di"] {:return-keys true}))
+    (check "execute-one! :return-keys sees through a leading line comment" {:id 5 :name "ed"}
+           (nj/execute-one! conn ["-- c\ninsert into ins (name) values (?)" "ed"] {:return-keys true}))
+    (check "execute-one! :return-keys on WITH ... INSERT answers the row" {:id 6 :name "fy"}
+           (nj/execute-one! conn ["with x as (select 'fy' as n) insert into ins (name) select n from x"] {:return-keys true}))
+    (check "with-returning leaves a WITH ... SELECT alone" nil
+           (shim/with-returning "with x as (select 1) select * from x" true))
     (check "execute! :return-keys on a select is not rewritten" [{:one 1}]
            (nj/execute! conn ["select 1 as one"] {:return-keys true}))
     (check "with-returning leaves a statement that already says RETURNING alone" nil

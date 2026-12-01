@@ -2,7 +2,8 @@
   "The next.jdbc compatibility surface: execute-one!, plan, execute-batch!'s
   real contract, datasources, with-transaction options, and the PG value
   model. Called from jdbc.core-test/-main; shares its check/failures plumbing."
-  (:require [jdbc.core :as jc]
+  (:require [clojure.string :as str]
+            [jdbc.core :as jc]
             [next.jdbc :as nj]
             [next.jdbc.sql :as sql]
             [next.jdbc.sql.builder :as b]
@@ -288,6 +289,26 @@
       (check "acquire after close-datasource throws" :closed
              (try (ds/acquire fd) :open (catch Exception _ :closed)))
       (.delete (java.io.File. f))))
+
+  (println "datasource printing hides passwords")
+  (let [shown (fn [spec] (.toString (ds/open-datasource spec)))
+        hides? (fn [spec] (not (str/includes? (shown spec) "SEKRIT")))]
+    (check "toString masks a :password key" true
+           (hides? {:vendor "postgresql" :host "h" :user "u" :password "SEKRIT"}))
+    (check "toString keeps the rest of the spec" true
+           (str/includes? (shown {:vendor "postgresql" :host "h" :password "SEKRIT"}) ":host \"h\""))
+    (check "toString masks a password in a uri string" true
+           (hides? "postgresql://u:SEKRIT@h:5432/db"))
+    (check "toString masks a password= query parameter" true
+           (hides? "jdbc:postgresql://h/db?user=u&password=SEKRIT"))
+    (check "toString masks a uri held in the spec map" true
+           (hides? {:connection-uri "postgresql://u:SEKRIT@h/db"}))
+    (let [d (ds/open-datasource {:vendor "postgresql" :password "SEKRIT"})]
+      (ds/close-datasource d)
+      (check "the closed-datasource error data masks the password" true
+             (try (ds/acquire d) false
+                  (catch Exception e
+                    (not (str/includes? (pr-str (ex-data e)) "SEKRIT")))))))
 
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]
     (println "next.jdbc PG value model (" pg-uri ")")

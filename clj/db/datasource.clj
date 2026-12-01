@@ -8,15 +8,36 @@
   next.jdbc/get-datasource wraps open-datasource, and every next.jdbc operation
   accepts a datasource where it accepts a connection (opening and closing per
   call, like next.jdbc's connection ownership rules)."
-  (:require [jdbc.core :as jc]))
+  (:require [clojure.string :as str]
+            [jdbc.core :as jc]))
 
 (def ^:private ds-tag :db/datasource)
+
+(defn- redact-uri [s]
+  (-> s
+      (str/replace #"(://[^/:@?#]*:)[^@/?#]*@" "$1****@")
+      (str/replace #"(?i)(password=)[^&;]*" "$1****")))
+
+(defn- password-key? [k]
+  (and (or (keyword? k) (string? k)) (= "password" (str/lower-case (name k)))))
+
+(defn- redact
+  "The spec with every password masked, for printing: toString and error data
+  end up in logs."
+  [spec]
+  (cond (string? spec) (redact-uri spec)
+        (map? spec)    (reduce-kv (fn [m k v]
+                                    (assoc m k (cond (password-key? k) "****"
+                                                     (string? v)       (redact-uri v)
+                                                     :else             v)))
+                                  {} spec)
+        :else          spec))
 
 (clojure.core/__register-class-methods! ds-tag
   {"getConnection" (fn [self] ((jolt.host/ref-get self :acquire)))
    "close"         (fn [self] (jolt.host/ref-put! self :closed true) nil)
    "isClosed"      (fn [self] (boolean (jolt.host/ref-get self :closed)))
-   "toString"      (fn [self] (str "db.datasource[" (pr-str (jolt.host/ref-get self :spec)) "]"))})
+   "toString"      (fn [self] (str "db.datasource[" (pr-str (redact (jolt.host/ref-get self :spec))) "]"))})
 
 ;; a datasource answers instance? javax.sql.DataSource, which is how library
 ;; code (next.jdbc itself, HugSQL, ...) distinguishes it from a connection.
@@ -40,7 +61,7 @@
     (jolt.host/ref-put! t :closed false)
     (jolt.host/ref-put! t :acquire
                         (fn [] (when (jolt.host/ref-get t :closed)
-                                 (throw (ex-info "datasource is closed" {:spec spec})))
+                                 (throw (ex-info "datasource is closed" {:spec (redact spec)})))
                           (jc/connection spec)))
     t))
 

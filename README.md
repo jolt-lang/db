@@ -152,6 +152,12 @@ against the JDBC contract works unchanged. Migratus depends on this: its
 create `schema_migrations`. Errors raised by the drivers themselves also carry
 `:jdbc/sql-error true` in their `ex-data`.
 
+A driver that knows the failure's SQLState and vendor error code puts them in
+that same `ex-data` as `:jdbc/sql-state` (a string) and `:jdbc/error-code` (an
+int), and `getSQLState` and `getErrorCode` answer them, on `SQLException` and on
+the `BatchUpdateException` a batch raises. Without them those answer nil and 0.
+SQLite and PostgreSQL don't send them yet.
+
 ## Registering a driver
 
 Vendor dispatch goes through a registry in `db.jdbc-shim`. SQLite and PostgreSQL

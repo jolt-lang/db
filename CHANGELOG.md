@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.2 (2026-12-01)
 
 - A driver can report a failure's SQLState and vendor error code: with
   `:jdbc/sql-state` and `:jdbc/error-code` next to `:jdbc/sql-error` in its

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A driver can report a failure's SQLState and vendor error code: with
+  `:jdbc/sql-state` and `:jdbc/error-code` next to `:jdbc/sql-error` in its
+  ex-data, `getSQLState` and `getErrorCode` answer them on `SQLException` and
+  `BatchUpdateException`. A driver that sends neither gets nil and 0, as before.
+  Needs jolt v0.8.26 or later when a driver sends them.
+
 ## v0.5.0 (2026-12-01)
 
 - `setTransactionIsolation` reaches the database. On PostgreSQL the level is

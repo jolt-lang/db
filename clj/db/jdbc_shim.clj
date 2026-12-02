@@ -68,9 +68,29 @@
 ;; The drivers report failures as ex-info carrying :jdbc/sql-error. Re-throw those
 ;; as typed SQLExceptions at the shim boundary so clojure.jdbc and its callers see
 ;; the class they expect.
+;;
+;; A driver that knows the failure's SQLState and vendor error code puts them in
+;; the same ex-data as :jdbc/sql-state (a string) and :jdbc/error-code (an int),
+;; and getSQLState / getErrorCode answer them. Without them those answer nil and
+;; 0, as before.
+(defn- driver-exception
+  "The class-name throwable (java.sql.SQLException or a subclass) for e: a
+  driver's :jdbc/sql-error ex-info, or an SQLException the shim already raised,
+  whose SQLState and code carry over."
+  [class-name e]
+  (let [d (ex-data e)
+        msg (str (ex-message e))
+        [state code] (if (instance? java.sql.SQLException e)
+                       [(.getSQLState e) (let [c (.getErrorCode e)] (when-not (zero? c) c))]
+                       [(:jdbc/sql-state d) (:jdbc/error-code d)])]
+    (cond
+      (and (nil? state) (nil? code)) (jolt.host/throwable class-name msg)
+      (= class-name "java.sql.BatchUpdateException") (java.sql.BatchUpdateException. msg state (or code 0))
+      :else (java.sql.SQLException. msg state (or code 0)))))
+
 (defn- as-sql-error [e]
   (if (:jdbc/sql-error (ex-data e))
-    (sql-error (ex-message e))
+    (throw (driver-exception "java.sql.SQLException" e))
     (throw e)))
 
 (defmacro ^:private sql-try [& body]
@@ -183,7 +203,7 @@
     ((:execute-batch (driver-of conn)) (handle conn) sql groups)
     (catch Exception e
       (if (:jdbc/sql-error (ex-data e))
-        (throw (jolt.host/throwable "java.sql.BatchUpdateException" (str (ex-message e))))
+        (throw (driver-exception "java.sql.BatchUpdateException" e))
         (throw e)))))
 
 (defn max-params
@@ -493,9 +513,8 @@
                           counts
                           (let [c (try (run-update conn (first sqls) [])
                                        (catch Exception e
-                                         (throw (jolt.host/throwable
-                                                 "java.sql.BatchUpdateException"
-                                                 (str (ex-message e))))))]
+                                         (throw (driver-exception
+                                                 "java.sql.BatchUpdateException" e))))]
                             (recur (next sqls) (conj counts c)))))))
    "executeUpdate" (fn [self sql] (run-update (tget self :conn) sql []))
    "executeQuery" (fn [self sql] (make-resultset (run-query (tget self :conn) sql [])))

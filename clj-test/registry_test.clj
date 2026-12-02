@@ -91,6 +91,51 @@
          (try (jc/connection {:vendor "fakedb" :fail-connect :raw}) :no
               (catch java.sql.SQLException _ :sql)
               (catch clojure.lang.ExceptionInfo _ :ex-info)))
+  (shim/register-driver! :fakeerr
+                         (let [dup (fn [& _] (throw (ex-info "Duplicate entry '1' for key 'PRIMARY'"
+                                                             {:jdbc/sql-error true
+                                                              :jdbc/sql-state "23000"
+                                                              :jdbc/error-code 1062})))]
+                           (assoc (fake-driver)
+                                  :uri-prefixes ["fakeerr:"] :vendor-names #{"fakeerr"}
+                                  :connect (fn [spec]
+                                             (if (and (map? spec) (:fail-connect spec))
+                                               (throw (ex-info "Access denied"
+                                                               {:jdbc/sql-error true
+                                                                :jdbc/sql-state "28000"
+                                                                :jdbc/error-code 1045}))
+                                               ((:connect (fake-driver)) spec)))
+                                  :update dup :execute-any dup :execute-batch dup)))
+  (let [codes (fn [e] [(class e) (ex-message e) (.getSQLState e) (.getErrorCode e)])
+        dup-msg "Duplicate entry '1' for key 'PRIMARY'"]
+    (check "codes: next.jdbc execute! carries SQLState and the vendor code"
+           [java.sql.SQLException dup-msg "23000" 1062]
+           (try (nj/execute! "fakeerr://x" ["insert into t values (1)"]) :no
+                (catch java.sql.SQLException e (codes e))))
+    (check "codes: Statement.executeUpdate carries them"
+           [java.sql.SQLException dup-msg "23000" 1062]
+           (with-open [c (jc/connection "fakeerr://x")]
+             (try (.executeUpdate (.createStatement (jdbc.proto/connection c)) "insert into t values (1)") :no
+                  (catch java.sql.SQLException e (codes e)))))
+    (check "codes: a batch failure is a BatchUpdateException with them"
+           [java.sql.BatchUpdateException dup-msg "23000" 1062]
+           (try (nj/execute-batch! "fakeerr://x" "insert into t values (?)" [[1] [2]] {}) :no
+                (catch java.sql.SQLException e (codes e))))
+    (check "codes: Statement.executeBatch carries them"
+           [java.sql.BatchUpdateException dup-msg "23000" 1062]
+           (with-open [c (jc/connection "fakeerr://x")]
+             (let [st (.createStatement (jdbc.proto/connection c))]
+               (.addBatch st "insert into t values (1)")
+               (try (.executeBatch st) :no
+                    (catch java.sql.SQLException e (codes e))))))
+    (check "codes: a connect failure carries them"
+           [java.sql.SQLException "Access denied" "28000" 1045]
+           (try (jc/connection {:vendor "fakeerr" :fail-connect true}) :no
+                (catch java.sql.SQLException e (codes e))))
+    (check "codes: a driver that sends none answers nil and 0"
+           [java.sql.SQLException "fake connect refused" nil 0]
+           (try (jc/connection {:vendor "fakedb" :fail-connect true}) :no
+                (catch java.sql.SQLException e (codes e)))))
   (check "registry: class names are findable" true (some? (Class/forName "test.FakeDriver")))
   (check "registry: unknown vendor still refused" true
          (try (jc/connection {:vendor "nosuchdb"}) :no

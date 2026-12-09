@@ -86,14 +86,33 @@
   [spec]
   (if (ds/datasource? spec) spec (ds/open-datasource (normalize-spec spec))))
 
+;; A DataSource or Connection that is not one of ours: a caller's own
+;; implementation (a reify or proxy, as a test double often is). It is driven
+;; through the java.sql interfaces, as next.jdbc drives any JDBC object.
+(defn- foreign-datasource? [x]
+  (and (not (ds/datasource? x)) (instance? javax.sql.DataSource x)))
+(defn- foreign-connection? [x]
+  (and (instance? java.sql.Connection x)
+       (not (and (jolt.host/table? x) (= (jolt.host/ref-get x :jolt/type) conn-tag)))))
+
+(defn- open-foreign
+  "A connection from a foreign DataSource, :read-only applied as next.jdbc's
+  get-connection applies it."
+  [^javax.sql.DataSource src opts]
+  (let [c (.getConnection src)]
+    (when (:read-only opts) (.setReadOnly c true))
+    c))
+
 (defn get-connection
   "Open a connection from a db-spec or a datasource, or return one that is
   already a wrapped connection (idempotent)."
-  [spec]
-  (cond
-    (instance? java.sql.Connection spec) spec
-    (ds/datasource? spec) (wrap-conn (ds/acquire spec))
-    :else (wrap-conn (jc/connection (normalize-spec spec)))))
+  ([spec] (get-connection spec {}))
+  ([spec opts]
+   (cond
+     (instance? java.sql.Connection spec) spec
+     (ds/datasource? spec) (wrap-conn (ds/acquire spec))
+     (foreign-datasource? spec) (open-foreign spec opts)
+     :else (wrap-conn (jc/connection (normalize-spec spec))))))
 
 (defn call-with-connection
   "Run f with a wrapped connection for `connectable`. A datasource or a bare
@@ -102,7 +121,8 @@
   [connectable f]
   (cond
     (instance? java.sql.Connection connectable) (f connectable)
-    (or (ds/datasource? connectable) (string? connectable) (map? connectable))
+    (or (ds/datasource? connectable) (foreign-datasource? connectable)
+        (string? connectable) (map? connectable))
     (let [w (get-connection connectable)]
       (try (f w) (finally (.close w))))
     :else (f (wrap-conn connectable))))          ; a raw jdbc.core connection
@@ -227,11 +247,59 @@
            (into [] (mapcat (fn [{:keys [labels rows]}] (rows->maps labels rows))) res)
            :else (mapv :count res)))))))
 
+(declare transact-own)
+
+(def ^:private isolation-levels
+  {:none 0 :read-uncommitted 1 :read-committed 2 :repeatable-read 4 :serializable 8})
+
+(defn- foreign-transact
+  "next.jdbc's transaction over a foreign java.sql.Connection: set the
+  isolation and read-only asked for, turn autocommit off, commit (or roll back
+  on :rollback-only or a throw), then put back what was there."
+  [^java.sql.Connection con f opts]
+  (let [iso (:isolation opts)
+        ro (:read-only opts)
+        old-ac (.getAutoCommit con)
+        old-iso (.getTransactionIsolation con)
+        old-ro (.isReadOnly con)]
+    (when iso (.setTransactionIsolation con (isolation-levels iso)))
+    (when ro (.setReadOnly con true))
+    (.setAutoCommit con false)
+    (try
+      (let [r (f con)]
+        (if (:rollback-only opts) (.rollback con) (.commit con))
+        r)
+      (catch Throwable t
+        (try (.rollback con)
+             (catch Throwable rb
+               (throw (ex-info (str "Unable to rollback transaction (" (ex-message rb)
+                                    "), while handling: " (ex-message t))
+                               {:rollback rb :handling t}))))
+        (throw t))
+      (finally
+        (.setAutoCommit con old-ac)
+        (when iso (.setTransactionIsolation con old-iso))
+        (when ro (.setReadOnly con old-ro))))))
+
 (defn transact*
   "Run (f tx-connection) in a transaction on the connectable. Options:
   :isolation (a next.jdbc keyword, becomes clojure.jdbc's :isolation-level),
   :read-only, :rollback-only. Nested calls become savepoints (jdbc.core)."
   [connectable f opts]
+  (cond
+    (foreign-datasource? connectable)
+    (let [con (open-foreign connectable opts)]
+      (try (foreign-transact con f opts) (finally (.close con))))
+    (foreign-connection? connectable) (foreign-transact connectable f opts)
+    :else (transact-own connectable f opts)))
+
+(defn transact
+  "Run (f tx-connection) in a transaction on the transactable, as next.jdbc's
+  transact does. opts as transact*."
+  ([transactable f] (transact* transactable f {}))
+  ([transactable f opts] (transact* transactable f (or opts {}))))
+
+(defn- transact-own [connectable f opts]
   (call-with-connection connectable
     (fn [w]
       (jc/atomic-apply

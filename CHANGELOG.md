@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `next.jdbc/transact` exists, as upstream's public function next to
+  `transact*` and `with-transaction`.
+- A `javax.sql.DataSource` or `java.sql.Connection` that isn't one of this
+  library's (a caller's `reify` or `proxy`, as test doubles often are) works
+  with `get-connection`, `transact` and `with-transaction`. The transaction
+  runs through the Connection interface as next.jdbc's does: isolation and
+  read-only set and restored, autocommit off, commit or rollback, and a
+  connection opened from the DataSource closed after. These used to fail with
+  "No implementation of method: :connection of protocol jdbc.proto/IConnection".
+
 ## v0.6.0 (2026-12-09)
 
 - `next.jdbc/plan` streams instead of reading the whole result first. SQLite

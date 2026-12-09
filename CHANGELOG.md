@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `next.jdbc/plan` streams instead of reading the whole result first. SQLite
+  steps the statement per row. PostgreSQL uses a cursor fetched `:fetch-size`
+  rows at a time (default 1000) inside a transaction, and single-row or
+  chunked mode outside one. `reduced` stops the query early, and an early stop
+  or a throw releases the statement and leaves the connection usable.
+  Drivers opt in with the new optional `:reduce-rows` registry key; one
+  without it is reduced over its materialised result as before.
+
 ## v0.5.2 (2026-12-01)
 
 - A driver can report a failure's SQLState and vendor error code: with

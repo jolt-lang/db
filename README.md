@@ -124,6 +124,16 @@ the drivers cannot see table names, so upstream's qualified default is not
 reproducible, and `next.jdbc.result-set` builder markers are accepted and
 ignored.
 
+`plan` streams. Rows are produced as the reduce asks for them, a `reduced`
+value stops the query, and the statement (and a connection plan opened from a
+datasource or spec) is released however the reduce ends. SQLite steps the
+statement one row at a time. PostgreSQL inside a transaction reads through a
+cursor, `:fetch-size` rows per `FETCH` (default 1000), so the reducing function
+can keep using the same connection. Outside a transaction, or for a statement a
+cursor cannot hold such as `INSERT ... RETURNING`, the rows arrive in single-row
+mode (chunks of `:fetch-size` on libpq 17+) and the connection is busy until
+the reduce ends; stopping a plain query early there cancels it.
+
 A datasource is `db.datasource`: an explicit `open-datasource` / `acquire` /
 `release` / `close-datasource` lifecycle over the drivers. It is a connection
 factory, not a pool — pooling can grow behind the same surface later, and this

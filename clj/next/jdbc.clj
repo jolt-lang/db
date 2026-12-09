@@ -179,19 +179,30 @@
            :else {:next.jdbc/update-count count}))))))
 
 (defn plan
-  "A reducible over the rows of `q`. The drivers hand back every row at once
-  (documented in db.jdbc-shim), so this reduces an already-materialized vector
-  — the value of plan here is the calling convention, not streaming. Rows are
-  plain unqualified keyword maps."
+  "A reducible over the rows of `q`, streamed: rows are produced as the reduce
+  asks for them and none are kept after the reducing fn has seen them. A
+  reduced value stops the query early, and however the reduce ends (finished,
+  reduced or thrown) the statement is released, along with the connection
+  when plan opened it from a datasource or spec. Rows are plain unqualified
+  keyword maps.
+
+  :fetch-size is how many rows postgres fetches at a time (default 1000).
+  sqlite steps one row at a time and ignores it. On postgres inside a
+  transaction a query runs through a cursor, so the reducing fn may use the
+  same connection; outside one, or for a statement a cursor cannot hold
+  (INSERT ... RETURNING), the connection is busy until the reduce ends."
   ([connectable q] (plan connectable q {}))
-  ([connectable q _opts]
+  ([connectable q opts]
    (reify clojure.lang.IReduceInit
      (reduce [_ f init]
        (call-with-connection connectable
          (fn [w]
-           (let [[sql params] (sqlvec q)
-                 {:keys [labels rows]} (shim/execute-any (shim-of w) sql params)]
-             (reduce f init (rows->maps labels rows)))))))))
+           (let [[sql params] (sqlvec q)]
+             (shim/reduce-rows (shim-of w) sql params opts
+                               (fn [labels]
+                                 (let [ks (mapv keyword labels)]
+                                   (fn [acc vs] (f acc (zipmap ks vs)))))
+                               init))))))))
 
 (defn- update-count-of [w sql params]
   (:count (shim/execute-any (shim-of w) sql params)))

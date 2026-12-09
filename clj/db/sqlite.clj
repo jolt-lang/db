@@ -233,3 +233,8 @@
 ;; change" for any statement.
 (defn total-changes [db] (sqlite3-total-changes db))
 (defn last-insert-rowid [db] (sqlite3-last-rowid db))
+
+(defn in-transaction?
+  "Whether a transaction is open on `db`, however it was begun."
+  [db]
+  (zero? (sqlite3-get-autocommit db)))

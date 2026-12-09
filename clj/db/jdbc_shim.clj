@@ -98,7 +98,12 @@
 
 ;; --- driver-facing operations ------------------------------------------------
 (defn- vendor [conn] (tget conn :vendor))
-(defn- handle [conn] (tget conn :handle))
+(defn- handle
+  "The driver handle behind `conn`. A closed connection has none to give: its
+  handle is freed, or back in a pool and lent to someone else."
+  [conn]
+  (when (tget conn :closed) (sql-error "connection is closed"))
+  (tget conn :handle))
 
 ;; --- driver registry ---------------------------------------------------------
 ;; One atom, one source of truth: :order is the registration order (it breaks
@@ -118,7 +123,8 @@
   Required keys: :uri-prefixes :vendor-names :connect :close :query-raw :update
   :execute-any :execute-batch :max-params :product-name :isolation :returning?.
   Optional keys: :class-names :read-only? :set-read-only! :set-schema!
-  :set-isolation! :get-isolation :reduce-rows."
+  :set-isolation! :get-isolation :reduce-rows, and for pooling :valid?
+  :in-transaction? :max-pool-size."
   [vendor-kw m]
   (let [missing (vec (remove #(contains? m %) required-driver-keys))]
     (when (seq missing)
@@ -652,6 +658,7 @@
    "setSchema" (fn [self s]
                  (when-let [f (and s (:set-schema! (driver-of self)))]
                    (sql-try (f (handle self) s)))
+                 (tput! self :schema s)
                  nil)
 
    "getMetaData" (fn [self] (make-dbmeta self))
@@ -804,6 +811,14 @@
       nm
       (if (str/starts-with? n "//") (subs n 2) n))))
 
+(defn- sqlite-path
+  "The file sqlite opens for a uri string (the \"sqlite:\" prefix comes off) or
+  a dbspec map."
+  [spec]
+  (if (string? spec)
+    (if (str/starts-with? spec "sqlite:") (subs spec 7) spec)
+    (sqlite-name (or (:subname spec) (:name spec)))))
+
 ;; --- the built-in drivers ----------------------------------------------------
 (register-driver!
  :sqlite
@@ -816,11 +831,16 @@
   :returning?    true
   ;; a uri string (the "sqlite:" prefix comes off) or a dbspec map
   :connect       (fn [spec]
-                   (let [h (sqlite/open (if (string? spec)
-                                          (if (str/starts-with? spec "sqlite:") (subs spec 7) spec)
-                                          (sqlite-name (or (:subname spec) (:name spec)))))]
+                   (let [h (sqlite/open (sqlite-path spec))]
                      (sqlite/query-raw h "PRAGMA foreign_keys=1;" [])
                      h))
+  ;; every connection to :memory: is a database of its own, so a pool of them
+  ;; would scatter one program's tables across several
+  :max-pool-size (fn [spec]
+                   (let [p (sqlite-path spec)]
+                     (when (or (= "" p) (str/includes? p ":memory:") (str/includes? p "mode=memory"))
+                       1)))
+  :in-transaction? (fn [h] (sqlite/in-transaction? h))
   :close         (fn [h] (sqlite/close h))
   :query-raw     (fn [h sql params] (sqlite/query-raw h sql params))
   :update        (fn [h sql params]
@@ -859,6 +879,8 @@
   ;; a uri string goes straight to libpq, a dbspec map is turned into one
   :connect       (fn [spec] (pg/connect (if (string? spec) spec (pg-uri spec))))
   :close         (fn [h] (pg/close h))
+  :valid?        (fn [h] (pg/alive? h))
+  :in-transaction? (fn [h] (pg/in-transaction? h))
   :query-raw     (fn [h sql params] (pg/all-raw h sql params))
   :update        (fn [h sql params] (pg/exec h sql params))
   :execute-any   (fn [h sql params] (pg/execute-any h sql params))
@@ -882,21 +904,16 @@
                                str/upper-case)]
                      (some (fn [[n s]] (when (= s l) n)) iso-levels)))})
 
-(defn- open-connection [[kw m] spec]
-  (make-connection kw m (sql-try ((:connect m) spec))))
-
-(defn connection
-  "Open a java.sql.Connection shim for a clojure.jdbc dbspec. Recognises the
-  classic :subprotocol/:subname form, the pretty :vendor/:name form, and a uri
-  string; anything else is not a spec this library can serve."
+(defn- resolve-driver
+  "[vendor-kw driver-map spec] for a uri string or dbspec map: the driver that
+  serves it and the spec to hand its :connect (a uri loses its jdbc: prefix).
+  Throws SQLException when no driver can serve it."
   [spec]
   (cond
-    (tagged? spec :jdbc/connection) spec
-
     (string? spec)
     (let [s (if (str/starts-with? spec "jdbc:") (subs spec 5) spec)]
-      (if-let [d (driver-for-uri s)]
-        (open-connection d s)
+      (if-let [[kw m] (driver-for-uri s)]
+        [kw m s]
         ;; no driver claims the string, so it is a sqlite path as it always was,
         ;; and the whole string is the path. A <scheme>:// string for any other
         ;; scheme is a uri for a driver that was never required, and it may hold
@@ -906,17 +923,90 @@
             (sql-error (str "no driver registered for " scheme
                             ":; require its driver namespace")))
           (if-let [m (get (:drivers @registry) :sqlite)]
-            (open-connection [:sqlite m] spec)
+            [:sqlite m spec]
             (sql-error "no driver claims this connection string and sqlite is not registered")))))
 
     (map? spec)
     (let [v (or (:subprotocol spec) (:vendor spec) (:dbtype spec))
           v (str/lower-case (str v))]
-      (if-let [d (driver-for-vendor v)]
-        (open-connection d spec)
+      (if-let [[kw m] (driver-for-vendor v)]
+        [kw m spec]
         (sql-error (str "unsupported vendor for this driver: " v))))
 
     :else (sql-error (str "invalid dbspec: " (pr-str spec)))))
+
+(defn connection
+  "Open a java.sql.Connection shim for a clojure.jdbc dbspec. Recognises the
+  classic :subprotocol/:subname form, the pretty :vendor/:name form, and a uri
+  string; anything else is not a spec this library can serve."
+  [spec]
+  (if (tagged? spec :jdbc/connection)
+    spec
+    (let [[kw m s] (resolve-driver spec)]
+      (make-connection kw m (sql-try ((:connect m) s))))))
+
+;; --- pooling -----------------------------------------------------------------
+;; db.datasource pools physical connections and lends each borrower a lease: a
+;; connection of its own over the same driver handle, whose close gives the
+;; handle back instead of closing it. The session state a borrower can change
+;; (read-only, isolation, schema) lives on the lease, so the pool can compare it
+;; with the state the physical connection was set up in.
+
+(defn max-pool-size
+  "The most connections a pool for `spec` should hold, when its driver limits
+  it (one for an in-memory sqlite database, which each connection would
+  otherwise get a separate copy of), or nil."
+  [spec]
+  (let [[_ m s] (resolve-driver spec)]
+    (when-let [f (:max-pool-size m)] (f s))))
+
+(defn session-state
+  "The session settings a borrower can change on `conn`."
+  [conn]
+  {:readonly (tget conn :readonly) :isolation (tget conn :isolation) :schema (tget conn :schema)})
+
+(defn set-session-state!
+  "Record `state` (from session-state) as `conn`'s, without telling the driver:
+  for a physical connection taking on the settings its setup lease made."
+  [conn state]
+  (doseq [[k v] state] (tput! conn k v))
+  nil)
+
+(defn lease
+  "A connection over `phys`'s driver handle, in `phys`'s session state, whose
+  close calls (on-close lease) rather than closing the handle."
+  [phys on-close]
+  (let [t (tt :jdbc/connection)]
+    (doseq [k [:vendor :handle :readonly :isolation :schema]] (tput! t k (tget phys k)))
+    (tput! t :autocommit true)
+    (tput! t :savepoints [])
+    (tput! t :closed false)
+    (tput! t :close-fn (fn [] (on-close t)))
+    t))
+
+(defn in-transaction?
+  "Whether `conn` is in a transaction: one it opened with autocommit off, or,
+  when the driver can tell, one a raw BEGIN opened."
+  [conn]
+  (or (not (tget conn :autocommit))
+      (boolean (when-let [f (:in-transaction? (driver-of conn))]
+                 (sql-try (f (handle conn)))))))
+
+(defn rollback!
+  "Roll back whatever transaction `conn` is in and leave it in autocommit."
+  [conn]
+  (exec! conn "ROLLBACK")
+  (tput! conn :autocommit true)
+  (tput! conn :savepoints [])
+  nil)
+
+(defn valid?
+  "Whether the driver still considers `conn`'s handle usable. Drivers without
+  a :valid? hook are trusted."
+  [conn]
+  (if-let [f (:valid? (driver-of conn))]
+    (boolean (f (handle conn)))
+    true))
 
 ;; --- java.sql.DriverManager --------------------------------------------------
 ;; clojure.jdbc's dbspec->connection ends at (DriverManager/getConnection url

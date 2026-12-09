@@ -6,8 +6,9 @@
   The surface: get-datasource / get-connection, execute! / execute-one! / plan,
   execute-batch! (the upstream contract: one SQL, a seq of parameter groups),
   and with-transaction with its options map. Every operation takes a
-  connectable — an open connection, a datasource (opened and closed per call,
-  next.jdbc's ownership rule), or a db-spec. Rows are unqualified lower-cased
+  connectable — an open connection, a datasource (a connection borrowed for
+  the call and given back after it, next.jdbc's ownership rule; a pooled
+  datasource from db.datasource/pooled-datasource keeps it open), or a db-spec. Rows are unqualified lower-cased
   keyword maps — the drivers cannot see table names, so the qualified builders
   upstream defaults to are not reproducible; next.jdbc.result-set's builder
   markers are accepted and ignored.
@@ -21,26 +22,9 @@
             [db.jdbc-shim :as shim]
             [jdbc.core :as jc]
             [jdbc.proto :as proto]
-            [db.datasource :as ds]
-            [clojure.string :as str]))
+            [db.datasource :as ds]))
 
-(defn- normalize-spec
-  "Map a next.jdbc-style db-spec onto what jdbc.core/connection accepts (a uri
-  string or a {:vendor :name ...} map). Passes through strings and specs that
-  jdbc.core already understands."
-  [spec]
-  (cond
-    (string? spec) spec
-    (map? spec)
-    (cond
-      (:connection-uri spec) (:connection-uri spec)
-      (:jdbcUrl spec)        (str/replace-first (:jdbcUrl spec) "jdbc:" "")
-      (:dbtype spec)         (-> spec
-                                 (dissoc :dbtype :dbname :subname)
-                                 (assoc :vendor (:dbtype spec)
-                                        :name   (or (:dbname spec) (:name spec) (:subname spec))))
-      :else                  spec)
-    :else spec))
+(def ^:private normalize-spec ds/normalize-spec)
 
 (def ^:private conn-tag :next.jdbc/connection)
 (def ^:private meta-tag :next.jdbc/dbmeta)

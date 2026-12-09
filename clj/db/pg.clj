@@ -103,6 +103,21 @@
 
 (defn close [conn] (PQfinish conn) nil)
 
+(declare all-raw)
+
+(defn alive?
+  "Whether the connection still answers: libpq only notices a dropped
+  connection when it next talks to the server, so this asks it something."
+  [conn]
+  (and (= CONNECTION-OK (PQstatus conn))
+       (try (all-raw conn "SELECT 1" []) true (catch Exception _ false))))
+
+(defn in-transaction?
+  "Whether the session is inside a transaction block (open, failed, or in an
+  unknown state that only a ROLLBACK can clear)."
+  [conn]
+  (not= PQTRANS-IDLE (PQtransactionStatus conn)))
+
 ;; --- bytea → byte-array ------------------------------------------------------
 ;; Results are still requested in text format (PQexecParams resultFormat 0), so a
 ;; bytea column arrives as text in whichever encoding bytea_output names: hex

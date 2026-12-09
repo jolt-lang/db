@@ -9,6 +9,22 @@
   or a throw releases the statement and leaves the connection usable.
   Drivers opt in with the new optional `:reduce-rows` registry key; one
   without it is reduced over its materialised result as before.
+- Connection pooling. `db.datasource/pooled-datasource` keeps up to `:max-size`
+  connections open and lends them out; closing a borrowed connection returns
+  it, rolled back if it was left in a transaction. `:init-sql` and `:init` run
+  once per physical connection, for PRAGMAs and session `SET`s. On a SQLite
+  file a next.jdbc read through a datasource drops from ~110 µs to ~40 µs, and
+  postgres no longer connects and authenticates per operation.
+- `db.pool` holds the `Connector` and `Pool` protocols the pool is built from,
+  and `fixed-pool`, so other libraries can pool their own databases or plug in
+  their own pool. Drivers get optional `:valid?`, `:in-transaction?` and
+  `:max-pool-size` registry keys.
+- A closed connection throws `SQLException` when used. It used to hand its
+  freed driver handle to the driver.
+- `(jdbc.core/connection ds)` works on a datasource: it dispatches as
+  `javax.sql.DataSource`, and `getConnection` answers a `java.sql.Connection`.
+- `db.datasource/normalize-spec` is public, and `open-datasource` accepts a
+  next.jdbc db-spec.
 
 ## v0.5.2 (2026-12-01)
 

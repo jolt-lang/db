@@ -49,13 +49,24 @@
 (ffi/defcfn PQexitPipelineMode "PQexitPipelineMode" [:pointer] :int)
 (ffi/defcfn PQpipelineSync     "PQpipelineSync"     [:pointer] :int :blocking)
 (ffi/defcfn PQgetResult        "PQgetResult"        [:pointer] :pointer :blocking)
+;; streaming a result (plan): single-row mode, chunked mode on libpq 17+, and
+;; cancelling a query the caller stopped reading
+(ffi/defcfn PQsendQueryParams  "PQsendQueryParams"  [:pointer :pointer :int :pointer :pointer :pointer :pointer :int] :int :blocking)
+(ffi/defcfn PQsetSingleRowMode "PQsetSingleRowMode" [:pointer] :int)
+(ffi/defcfn PQsetChunkedRowsMode "PQsetChunkedRowsMode" [:pointer :int] :int)
+(ffi/defcfn PQgetCancel        "PQgetCancel"        [:pointer] :pointer)
+(ffi/defcfn PQcancel           "PQcancel"           [:pointer :pointer :int] :int :blocking)
+(ffi/defcfn PQfreeCancel       "PQfreeCancel"       [:pointer] :void)
 
 (def ^:private CONNECTION-OK 0)
 (def ^:private PGRES-COMMAND-OK 1)
 (def ^:private PGRES-TUPLES-OK 2)
 (def ^:private PGRES-PIPELINE-SYNC 10)
 (def ^:private PGRES-PIPELINE-ABORTED 11)
+(def ^:private PGRES-SINGLE-TUPLE 9)
+(def ^:private PGRES-TUPLES-CHUNK 12)
 (def ^:private PQTRANS-IDLE 0)
+(def ^:private PQTRANS-INTRANS 2)
 ;; column type Oids worth coercing back to jolt numbers/booleans/byte-arrays
 (def ^:private int-oids #{20 21 23})            ; int8 / int2 / int4 (+ serial)
 (def ^:private float-oids #{700 701})           ; float4 / float8
@@ -414,19 +425,23 @@
         (array-elem-oid oid)  (try-parse (fn [v] (parse-pg-array v (array-elem-oid oid))) s)
         :else                 s))
 
+(defn- result-labels [res ncols] (mapv (fn [c] (PQfname res c)) (range ncols)))
+(defn- result-oids [res ncols] (mapv (fn [c] (PQftype res c)) (range ncols)))
+
+(defn- read-row
+  "Row `r` of a PGresult, its values coerced by column type."
+  [res oids r]
+  (mapv (fn [c]
+          (when (zero? (PQgetisnull res r c))
+            (coerce (nth oids c) (PQgetvalue res r c))))
+        (range (count oids))))
+
 (defn- read-result
   "Labels + coerced rows off a PGresult with `ncols` fields (caller clears)."
   [res ncols]
-  (let [nrows (PQntuples res)
-        labels (mapv (fn [c] (PQfname res c)) (range ncols))
-        oids (mapv (fn [c] (PQftype res c)) (range ncols))
-        rows (mapv (fn [r]
-                     (mapv (fn [c]
-                             (when (zero? (PQgetisnull res r c))
-                               (coerce (nth oids c) (PQgetvalue res r c))))
-                           (range ncols)))
-                   (range nrows))]
-    {:labels labels :rows rows}))
+  (let [oids (result-oids res ncols)]
+    {:labels (result-labels res ncols)
+     :rows (mapv (fn [r] (read-row res oids r)) (range (PQntuples res)))}))
 
 (defn all-raw
   "Run `sql` and return {:labels [col-name ...] :rows [[v ...]]}, keeping column
@@ -608,3 +623,175 @@
   "The most parameters one statement may carry: the protocol's 16-bit count."
   [_conn]
   65535)
+
+;; --- streaming (plan) ----------------------------------------------------------
+;; plan reduces rows as they arrive instead of holding the whole result. Two
+;; ways, picked per call:
+;;
+;; Inside a transaction a query that a cursor can hold runs as DECLARE ... /
+;; FETCH n / CLOSE. Between fetches the connection is free, so the reducing fn
+;; can run statements on it, and stopping early is one CLOSE.
+;;
+;; Anywhere else (no transaction, or a statement a cursor refuses, such as
+;; INSERT ... RETURNING) the query is sent with PQsendQueryParams and read in
+;; single-row mode, or in chunks of n rows on libpq 17+. The connection is busy
+;; until the result is read to its end, so stopping early reads the rest off
+;; and discards it. A plain query outside a transaction is cancelled first, so
+;; that costs no more than a round trip. Nothing is cancelled inside a
+;; transaction (it would abort it) or for a data-changing statement (it would
+;; undo the change).
+
+(def ^:private default-fetch-size 1000)
+
+(def ^:dynamic *chunked-rows*
+  "nil reads a streamed result in chunks when libpq is 17 or newer, row by row
+  before that; true or false forces it."
+  nil)
+
+(defn- chunked-rows? []
+  (if (nil? *chunked-rows*) (>= (PQlibVersion) 170000) *chunked-rows*))
+
+(defn- fetch-size [opts]
+  (let [n (:fetch-size opts)]
+    (if (and (integer? n) (pos? n)) n default-fetch-size)))
+
+(defn- strip-leading
+  "`sql` from its first token on: leading whitespace, comments and opening
+  parentheses skipped."
+  [sql]
+  (let [len (count sql)]
+    (loop [i 0]
+      (let [c (at sql len i) nxt (at sql len (inc i))]
+        (cond
+          (nil? c)                          ""
+          (or (str/blank? (str c)) (= c \()) (recur (inc i))
+          (and (= c \-) (= nxt \-))         (recur (skip-line-comment sql len i))
+          (and (= c \/) (= nxt \*))         (recur (skip-block-comment sql len i))
+          :else                             (subs sql i))))))
+
+(defn- trim-statement
+  "`sql` without the semicolon and whitespace a statement may end in."
+  [sql]
+  (str/replace sql #"[\s;]+$" ""))
+
+(defn cursor-query?
+  "True when DECLARE CURSOR can hold `sql`: a SELECT (not SELECT INTO),
+  VALUES or TABLE, or a WITH whose parts only read. The test is by keyword and
+  errs towards false, which only costs the cursor."
+  [sql]
+  (let [s (str/lower-case (strip-leading (trim-statement sql)))]
+    (boolean
+     (and (not (str/includes? s ";"))
+          (or (and (re-find #"^select\b" s) (not (re-find #"\binto\b" s)))
+              (re-find #"^(values|table)\b" s)
+              (and (re-find #"^with\b" s)
+                   (not (re-find #"\b(insert|update|delete|merge|into)\b" s))))))))
+
+(defn- reduce-result
+  "Reduce the rows of one PGresult into acc: [acc rf stop?]. rf is made from
+  the result's labels on first use; stop? is true once rf answered reduced."
+  [res make-rf rf acc]
+  (let [ncols (PQnfields res)
+        nrows (PQntuples res)]
+    (if (zero? nrows)
+      [acc rf false]
+      (let [rf (or rf (make-rf (result-labels res ncols)))
+            oids (result-oids res ncols)]
+        (loop [r 0 acc acc]
+          (if (= r nrows)
+            [acc rf false]
+            (let [acc (rf acc (read-row res oids r))]
+              (if (reduced? acc) [@acc rf true] (recur (inc r) acc)))))))))
+
+(def ^:private cursor-seq (atom 0))
+
+(defn- reduce-cursor [conn sql params n make-rf init]
+  (let [cur (str "jolt_plan_" (swap! cursor-seq inc))
+        fetch (str "FETCH FORWARD " n " FROM " cur)]
+    (PQclear (run conn (str "DECLARE " cur " NO SCROLL CURSOR FOR " (trim-statement sql)) params))
+    (try
+      (loop [acc init rf nil]
+        (let [res (run conn fetch [])
+              nrows (PQntuples res)
+              [acc rf stop?] (try (reduce-result res make-rf rf acc)
+                                  (finally (PQclear res)))]
+          (if (or stop? (< nrows n)) acc (recur acc rf))))
+      (finally
+        ;; an aborted transaction already dropped the cursor, and CLOSE would
+        ;; only fail in place of the error that aborted it
+        (when (= PQTRANS-INTRANS (PQtransactionStatus conn))
+          (try (PQclear (run conn (str "CLOSE " cur) []))
+               (catch Exception _ nil)))))))
+
+(defn- cancel! [conn]
+  (let [c (PQgetCancel conn)]
+    (when-not (ffi/null? c)
+      (let [buf (ffi/alloc 256)]
+        (try (PQcancel c buf 256)
+             (finally (ffi/free buf) (PQfreeCancel c)))))))
+
+(defn- drain! [conn]
+  (loop []
+    (let [res (PQgetResult conn)]
+      (when-not (ffi/null? res)
+        (PQclear res)
+        (recur)))))
+
+(defn- reduce-row-mode [conn sql params n cancel? make-rf init]
+  (let [[types values lengths formats owned] (param-arrays params)
+        sent (try
+               (with-c-strings [(pg-placeholders sql)]
+                 (fn [sql*]
+                   (PQsendQueryParams conn sql* (count params) types values lengths formats 0)))
+               (finally (doseq [p owned] (ffi/free p))))]
+    (when-not (= 1 sent)
+      (throw (ex-info (str "pg query failed: " (PQerrorMessage conn))
+                      {:sql sql :jdbc/sql-error true})))
+    ;; should the mode not take, the rows arrive as one TUPLES_OK result,
+    ;; which is reduced all the same
+    (if (chunked-rows?)
+      (PQsetChunkedRowsMode conn n)
+      (PQsetSingleRowMode conn))
+    (let [finished? (volatile! false)]
+      (try
+        (loop [acc init rf nil err nil]
+          (let [res (PQgetResult conn)]
+            (if (ffi/null? res)
+              (do (vreset! finished? true)
+                  (if err
+                    (throw (ex-info (str "pg query failed: " err) {:sql sql :jdbc/sql-error true}))
+                    acc))
+              (let [st (PQresultStatus res)]
+                (if (or (= st PGRES-SINGLE-TUPLE) (= st PGRES-TUPLES-CHUNK)
+                        (= st PGRES-TUPLES-OK) (= st PGRES-COMMAND-OK))
+                  (let [[acc rf stop?] (try (reduce-result res make-rf rf acc)
+                                            (finally (PQclear res)))]
+                    (if stop? acc (recur acc rf err)))
+                  (let [msg (PQresultErrorMessage res)]
+                    (PQclear res)
+                    (recur acc rf (or err msg))))))))
+        (finally
+          ;; stopped early or thrown out of: the rest of the result is still
+          ;; coming, and the connection takes no other statement until it is read
+          (when-not @finished?
+            (when cancel? (cancel! conn))
+            (drain! conn)))))))
+
+(defn reduce-raw
+  "Reduce the rows of `sql` as they arrive, holding at most :fetch-size of them
+  (default 1000). (make-rf labels) gives the reducing fn, called as (rf acc
+  row-values); a reduced value stops the query early. The cursor or the
+  connection's pending result is released however the reduce ends."
+  [conn sql params opts make-rf init]
+  (let [n (fetch-size opts)
+        st (PQtransactionStatus conn)
+        reads? (cursor-query? sql)]
+    (if (and reads? (= st PQTRANS-INTRANS))
+      (reduce-cursor conn sql params n make-rf init)
+      (reduce-row-mode conn sql params n (and reads? (= st PQTRANS-IDLE)) make-rf init))))
+
+(defn transaction-status
+  "libpq's PQtransactionStatus: 0 idle, 1 a command in progress, 2 in a
+  transaction, 3 in a failed transaction, 4 unknown."
+  [conn]
+  (PQtransactionStatus conn))

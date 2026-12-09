@@ -150,6 +150,29 @@
         {:labels labels :rows (step-all db stmt (count labels))})
       (finally (sqlite3-finalize stmt)))))
 
+(defn reduce-raw
+  "Run `sql` with `params` and reduce its rows as sqlite produces them, one
+  sqlite3_step per row, so no more than the current row is held. (make-rf
+  labels) gives the reducing fn, called as (rf acc row-values). A reduced
+  value stops the stepping. The statement is finalized however the reduce
+  ends, so an early stop or a throw leaves nothing open on the connection."
+  [db sql params make-rf init]
+  (let [stmt (prepare! db sql)]
+    (try
+      (bind-params! stmt params)
+      (let [labels (labels-of stmt)
+            ncol (count labels)
+            rf (make-rf labels)]
+        (loop [acc init]
+          (let [r (sqlite3-step stmt)]
+            (cond
+              (= r SQLITE-ROW)  (let [acc (rf acc (read-values stmt ncol))]
+                                  (if (reduced? acc) @acc (recur acc)))
+              (= r SQLITE-DONE) acc
+              :else (throw (ex-info (str "sqlite step failed: " (sqlite3-errmsg db))
+                                    {:rc r :jdbc/sql-error true}))))))
+      (finally (sqlite3-finalize stmt)))))
+
 (defn execute-batch
   "Run `sql` once per parameter group in `groups`, compiling it once and
   rebinding it for each. Answers a vector of {:labels :rows :count}, one per

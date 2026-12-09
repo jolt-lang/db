@@ -69,6 +69,81 @@
     (check (label "after the failed insert-multi! nothing was added") 20000 (count (rows)))
     (nj/execute! conn "drop table bt")))
 
+(defn- plan-checks
+  "plan streams rows as it is reduced, shared by the sqlite and postgres runs.
+  `conn` is a connection whose table ps holds x = 1..n; `spec` opens another
+  connection to the same database, for the connection-owned case. `poison` is
+  an expression over x that fails at run time when x equals its parameter,
+  so a reduce that stops before that row proves the row was never produced."
+  [check tag conn spec n poison]
+  (let [label (fn [s] (str tag " " s))
+        poisoned (fn [at] [(str "select " poison " as x from ps") at])
+        take-k (fn [k] (fn [acc _] (let [acc (inc acc)] (if (= acc k) (reduced acc) acc))))
+        cnt (fn [c] (:n (nj/execute-one! c ["select count(*) as n from ps"])))
+        negs (fn [c] (:n (nj/execute-one! c ["select count(*) as n from ps where x < 0"])))]
+    (check (label "plan stops on reduced before a later row is produced") 10
+           (reduce (take-k 10) 0 (nj/plan conn (poisoned (- n 5)))))
+    (check (label "a full reduce reaches the failing row") :threw
+           (threw? #(reduce + 0 (eduction (map :x) (nj/plan conn (poisoned (- n 5)))))))
+    (check (label "the connection runs statements after a failed plan") n (cnt conn))
+    (check (label "an exception from the reducing fn propagates") "boom"
+           (try (reduce (fn [_ _] (throw (ex-info "boom" {}))) 0 (nj/plan conn ["select x from ps"]))
+                (catch Exception e (ex-message e))))
+    (check (label "the connection runs statements after the reducing fn threw") n (cnt conn))
+    (check (label "a full reduce sees every row in order")
+           [n (quot (* n (inc n)) 2) 1 n]
+           (reduce (fn [[c s f _] {:keys [x]}] [(inc c) (+ s x) (or f x) x])
+                   [0 0 nil nil]
+                   (nj/plan conn ["select x from ps order by x"] {:fetch-size 7})))
+    (check (label "plan over a statement with no result set reduces nothing") 0
+           (reduce (fn [acc _] (inc acc)) 0 (nj/plan conn ["update ps set x = x where x < 0"])))
+
+    (check (label "in a transaction: reduced, then the same transaction keeps going")
+           [3 n 1]
+           (nj/with-transaction [tx conn]
+             (let [a (reduce (take-k 3) 0 (nj/plan tx (poisoned (- n 5)) {:fetch-size 50}))
+                   b (cnt tx)]
+               (nj/execute! tx ["insert into ps (x) values (?)" -1])
+               [a b (negs tx)])))
+    (check (label "the transaction that streamed committed") 1 (negs conn))
+    (nj/execute! conn ["delete from ps where x < 0"])
+    (check (label "in a transaction: small :fetch-size still sees every row") [50 1275]
+           (nj/with-transaction [tx conn]
+             (reduce (fn [[c s] {:keys [x]}] [(inc c) (+ s x)]) [0 0]
+                     (nj/plan tx ["select x from ps where x <= ? order by x" 50] {:fetch-size 7}))))
+    (check (label "in a transaction: the reducing fn can query the same connection") 6
+           (nj/with-transaction [tx conn]
+             (reduce (fn [acc {:keys [x]}]
+                       (+ acc (:x (nj/execute-one! tx ["select x from ps where x = ?" x]))))
+                     0 (nj/plan tx ["select x from ps where x <= 3 order by x"] {:fetch-size 2}))))
+    (check (label "in a transaction: an exception mid-reduce rolls back and frees the connection")
+           ["boom" 0 n]
+           (let [m (try (nj/with-transaction [tx conn]
+                          (nj/execute! tx ["insert into ps (x) values (?)" -2])
+                          (reduce (fn [acc _] (if (= acc 4) (throw (ex-info "boom" {})) (inc acc)))
+                                  0 (nj/plan tx ["select x from ps order by x"] {:fetch-size 3})))
+                        (catch Exception e (ex-message e)))]
+             [m (negs conn) (cnt conn)]))
+    (check (label "in a transaction: INSERT ... RETURNING stopped early still inserts every row")
+           [[-3] 2]
+           (nj/with-transaction [tx conn {:rollback-only true}]
+             [(into [] (comp (map :x) (take 1))
+                    (nj/plan tx ["insert into ps (x) values (?), (?) returning x" -3 -4]))
+              (negs tx)]))
+    (check (label "INSERT ... RETURNING stopped early inserts every row") 2
+           (do (reduce (fn [_ _] (reduced nil)) nil
+                       (nj/plan conn ["insert into ps (x) values (?), (?) returning x" -5 -6]))
+               (negs conn)))
+    (nj/execute! conn ["delete from ps where x < 0"])
+
+    (check (label "plan on a spec opens its own connection, stopped early") [5 5 5]
+           (vec (repeatedly 3 #(reduce (take-k 5) 0 (nj/plan spec (poisoned (- n 5)))))))
+    (check (label "plan on a spec, reducing fn threw") "boom"
+           (try (reduce (fn [_ _] (throw (ex-info "boom" {}))) 0 (nj/plan spec ["select x from ps"]))
+                (catch Exception e (ex-message e))))
+    (check (label "plan on a spec, full reduce") n
+           (reduce (fn [acc _] (inc acc)) 0 (nj/plan spec ["select x from ps"])))))
+
 (defn run [check]
   (println "next.jdbc surface over sqlite (:memory:)")
   (let [conn (nj/get-connection "sqlite::memory:")]
@@ -333,6 +408,37 @@
     (.close conn)
     (.delete (java.io.File. f)))
 
+  (println "which postgres statements plan runs through a cursor")
+  (doseq [[sql want] [["select x from t" true]
+                      ["  -- note\n /* c */ (SELECT 1) ;" true]
+                      ["values (1), (2)" true]
+                      ["table t" true]
+                      ["with a as (select 1) select * from a" true]
+                      ["select x into t2 from t" false]
+                      ["with a as (insert into t values (1) returning x) select * from a" false]
+                      ["insert into t values (1) returning x" false]
+                      ["update t set x = 1 returning x" false]
+                      ["select 1; select 2" false]]]
+    (check (str "cursor-query? " (pr-str sql)) want (db.pg/cursor-query? sql)))
+
+  (println "plan streaming over sqlite")
+  (let [f (str "/tmp/njdbc-plan-" (System/currentTimeMillis) ".db")
+        spec {:dbtype "sqlite" :dbname f}
+        conn (nj/get-connection spec)
+        n 20000]
+    (nj/execute! conn "create table ps (x integer)")
+    (nj/execute! conn [(str "with recursive s(i) as (select 1 union all select i + 1 from s where i < ?) "
+                            "insert into ps select i from s") n])
+    (plan-checks check "sqlite" conn spec n
+                 "case when x = ? then abs(x - x - 9223372036854775807 - 1) else x end")
+    ;; sqlite refuses to drop a table a live statement still reads, so this
+    ;; fails if any plan above left its statement unfinalized
+    (reduce (fn [_ _] (reduced nil)) nil (nj/plan conn ["select x from ps"]))
+    (check "sqlite plan finalizes its statement" :dropped
+           (do (nj/execute! conn ["drop table ps"]) :dropped))
+    (.close conn)
+    (.delete (java.io.File. f)))
+
   (println "datasources")
   (let [d (nj/get-datasource {:dbtype "sqlite" :dbname ":memory:"})]
     (check "get-datasource answers instance? DataSource" true
@@ -471,6 +577,21 @@
              (:c (nj/execute-one! conn ["select ?::text[] as c" ["x" "y z"]])))
       (check "pg execute-batch! over param groups" [1 1]
              (nj/execute-batch! conn "insert into nj_vals (n) values (?::numeric)" [["1"] ["2"]] {}))
+      (println "plan streaming over postgres")
+      (let [n 20000
+            backends (fn [] (:n (nj/execute-one! conn ["select count(*) as n from pg_stat_activity where datname = current_database()"])))
+            before (backends)]
+        (nj/execute! conn "drop table if exists ps")
+        (nj/execute! conn "create table ps (x integer)")
+        (nj/execute! conn ["insert into ps select generate_series(1, ?)" n])
+        (plan-checks check "pg" conn pg-uri n "case when x = ? then 1 / (x - x) else x end")
+        (binding [db.pg/*chunked-rows* false]
+          (plan-checks check "pg/single-row" conn pg-uri n "case when x = ? then 1 / (x - x) else x end"))
+        (check "pg plan outside a transaction leaves none open" 0
+               (do (reduce (fn [_ _] (reduced nil)) nil (nj/plan conn ["select x from ps"]))
+                   (db.pg/transaction-status (jolt.host/ref-get (jdbc.proto/connection (nj/conn-raw conn)) :handle))))
+        (check "pg plan on a spec closes the connection it opened" before (backends))
+        (nj/execute! conn "drop table ps"))
       (println "batches over postgres (pipelined)")
       (batch-checks check "pg" conn "serial primary key")
       (println "batches over postgres (no pipeline, as on libpq < 14)")

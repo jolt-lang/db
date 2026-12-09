@@ -118,7 +118,7 @@
   Required keys: :uri-prefixes :vendor-names :connect :close :query-raw :update
   :execute-any :execute-batch :max-params :product-name :isolation :returning?.
   Optional keys: :class-names :read-only? :set-read-only! :set-schema!
-  :set-isolation! :get-isolation."
+  :set-isolation! :get-isolation :reduce-rows."
   [vendor-kw m]
   (let [missing (vec (remove #(contains? m %) required-driver-keys))]
     (when (seq missing)
@@ -192,6 +192,20 @@
   [conn sql params]
   (sql-try
     ((:execute-any (driver-of conn)) (handle conn) sql params)))
+
+(defn reduce-rows
+  "Reduce the rows of `sql` as the driver produces them. (make-rf labels)
+  answers the reducing fn, called as (rf acc row-values); a reduced value
+  stops the reduce early, and the result comes back unwrapped. `opts` carries
+  :fetch-size, the rows a driver may fetch at a time. A driver without an
+  optional :reduce-rows key is reduced over its execute-any result instead,
+  which holds every row at once."
+  [conn sql params opts make-rf init]
+  (sql-try
+    (if-let [rr (:reduce-rows (driver-of conn))]
+      (rr (handle conn) sql params opts make-rf init)
+      (let [{:keys [labels rows]} ((:execute-any (driver-of conn)) (handle conn) sql params)]
+        (reduce (make-rf labels) init rows)))))
 
 (defn execute-batch
   "Run `sql` once per parameter group: compiled once, and on postgres
@@ -819,6 +833,8 @@
                       ;; a total-changes delta, not changes(): changes() reads
                       ;; stale after DDL (it reports the last DML statement)
                       :count (if (seq labels) 0 (- (sqlite/total-changes h) before))}))
+  :reduce-rows   (fn [h sql params _opts make-rf init]
+                   (sqlite/reduce-raw h sql params make-rf init))
   :execute-batch (fn [h sql groups] (sqlite/execute-batch h sql groups))
   :max-params    (fn [h] (sqlite/max-params h))
   ;; sqlite has only SERIALIZABLE and READ UNCOMMITTED, so like its JDBC driver
@@ -846,6 +862,8 @@
   :query-raw     (fn [h sql params] (pg/all-raw h sql params))
   :update        (fn [h sql params] (pg/exec h sql params))
   :execute-any   (fn [h sql params] (pg/execute-any h sql params))
+  :reduce-rows   (fn [h sql params opts make-rf init]
+                   (pg/reduce-raw h sql params opts make-rf init))
   :execute-batch (fn [h sql groups] (pg/execute-batch h sql groups))
   :max-params    (fn [h] (pg/max-params h))
   :set-schema!   (fn [h s] (pg/exec h (str "SET search_path TO " s) []) nil)

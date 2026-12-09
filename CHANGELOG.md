@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.0 (2026-12-09)
 
 - `next.jdbc/plan` streams instead of reading the whole result first. SQLite
   steps the statement per row. PostgreSQL uses a cursor fetched `:fetch-size`

@@ -23,6 +23,10 @@
   freed driver handle to the driver.
 - `(jdbc.core/connection ds)` works on a datasource: it dispatches as
   `javax.sql.DataSource`, and `getConnection` answers a `java.sql.Connection`.
+- clojure.jdbc is at v0.9.4, whose `fetch`, `execute!`, `insert!`,
+  `update!` and `delete!` close the connection they open from a datasource or
+  spec. They used to leave it open, which leaked a native connection per call
+  and would drain a pool.
 - `db.datasource/normalize-spec` is public, and `open-datasource` accepts a
   next.jdbc db-spec.
 

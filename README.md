@@ -180,12 +180,14 @@ a nested borrow from it waits for the outer one. A borrower that times out
 gets an `SQLException` with SQLState `08001`, and one borrowing from a closed
 datasource gets `08003`.
 
-Leaving the pool is the borrower's job. `jdbc.core/fetch` and `execute!` given
-a datasource (or a spec) open a connection and never close it, which drains a
-pool, so borrow one with `with-open` for jdbc.core:
+`jdbc.core/fetch`, `execute!`, `insert!` and the other one-shot operations,
+given a datasource, borrow a connection for the call and give it back.
+`prepared-statement` and `fetch-lazy` return objects tied to their connection,
+so borrow one with `with-open` for those:
 
 ```clojure
-(with-open [conn (jdbc.core/connection db)] (jdbc.core/fetch conn "select 1"))
+(with-open [conn (jdbc.core/connection db)]
+  (with-open [cursor (jdbc.core/fetch-lazy conn "select * from big")] ...))
 ```
 
 ### Extending the pool

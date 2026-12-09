@@ -171,6 +171,14 @@
     (check "jdbc.core atomic on a pooled connection commits" [{:x 103}]
            (with-open [c (jc/connection d)] (jc/fetch c "select x from t where x = 103")))
 
+    (check "jdbc.core/fetch on a pooled datasource gives its connection back" [[{:x 103}] 0]
+           [(jc/fetch d "select x from t where x = 103") (:in-use (ds/stats d))])
+    (check "jdbc.core/execute! on a pooled datasource gives its connection back" 0
+           (do (jc/execute! d "update t set x = x where x = 103") (:in-use (ds/stats d))))
+    (check "a plan stopped early gives its connection back" [0 0]
+           [(reduce (fn [_ row] (reduced (:x row))) nil (nj/plan d ["select 0 as x from t"]))
+            (:in-use (ds/stats d))])
+
     (let [before @inits]
       (with-open [c (ds/acquire d)]
         (.setReadOnly (jdbc.proto/connection c) true))

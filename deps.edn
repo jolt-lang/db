@@ -23,7 +23,7 @@
  ;; jdbc.util/lower-case calls (Locale/US), which that library provides rather
  ;; than jolt core (RFC 0008), and it sits in the path of every insert.
  :deps {io.github.yogthos/clojure.jdbc {:git/url "https://github.com/yogthos/clojure.jdbc.git"
-                                        :git/sha "f6c88efb2db79533047f2aa8c4e490cfed500bcd"}
+                                        :git/sha "c88d77fd10b59aab487bdf7ecf4e8ecbcb2e3188"}
         io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
                                   :git/sha "e8940a9dd19391fedc85149f74f91d6850940ada"}}
 

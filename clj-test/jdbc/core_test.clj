@@ -6,6 +6,7 @@
   (:require [db.jdbc]
             [next-jdbc-test]
             [registry-test]
+            [pool-test]
             [jdbc.core :as jdbc]
             ;; the placeholder rewriter lives in the pg driver; requiring it here
             ;; lets the sqlite-only run cover the lexer table. Loading db.pg does
@@ -335,6 +336,7 @@
 
   (next-jdbc-test/run check)
   (registry-test/run check)
+  (pool-test/run check)
 
   (if (pos? @failures)
     (throw (ex-info "test failures" {:n @failures}))

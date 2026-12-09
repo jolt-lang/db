@@ -135,9 +135,76 @@ mode (chunks of `:fetch-size` on libpq 17+) and the connection is busy until
 the reduce ends; stopping a plain query early there cancels it.
 
 A datasource is `db.datasource`: an explicit `open-datasource` / `acquire` /
-`release` / `close-datasource` lifecycle over the drivers. It is a connection
-factory, not a pool — pooling can grow behind the same surface later, and this
-library deliberately does not emulate HikariCP.
+`release` / `close-datasource` lifecycle over the drivers. `open-datasource`
+is a connection factory: each acquire opens a connection and closing it closes
+it. For a pool, use `pooled-datasource` (below).
+
+## Connection pooling
+
+`db.datasource/pooled-datasource` keeps connections open and lends them out.
+Closing a borrowed connection gives it back. Everything that takes a datasource
+takes a pooled one: next.jdbc operations, `with-transaction`, and
+`(jdbc/connection ds)`.
+
+```clojure
+(require '[db.datasource :as ds] '[next.jdbc :as jdbc])
+(def db (ds/pooled-datasource "sqlite:app.db"
+          {:max-size 4
+           :init-sql ["PRAGMA journal_mode = WAL" "PRAGMA busy_timeout = 5000"]}))
+(jdbc/execute! db ["select * from users where id = ?" 1])   ; borrows and returns
+(ds/stats db)                                               ; {:max-size 4 :open 1 :idle 1 :in-use 0}
+(ds/close-datasource db)
+```
+
+`:init-sql` (SQL strings) and `:init` (`(fn [conn])`, given a connection that
+jdbc.core and next.jdbc both accept) run once on each new physical connection.
+That is where PRAGMAs and postgres `SET`s go. The spec's `:read-only`,
+`:isolation-level` and `:schema` are applied there too.
+
+| option | default | |
+|---|---|---|
+| `:max-size` | 10 | most connections open at once |
+| `:acquire-timeout-ms` | 30000 | how long a borrower waits before an `SQLException` |
+| `:validate-after-ms` | 1000 | an idle connection older than this is checked before reuse |
+| `:max-idle-ms` | 600000 | close a connection idle this long (nil: never) |
+| `:max-lifetime-ms` | 1800000 | close a connection this old (nil: never) |
+| `:init`, `:init-sql` | | per-connection setup |
+| `:pool-fn` | `db.pool/fixed-pool` | `(fn [connector opts] pool)` for another pool implementation |
+
+When a connection comes back in a transaction (autocommit off, or a raw
+`BEGIN`), it is rolled back. When its read-only, isolation or schema setting
+was changed and not restored, it is closed instead of reused, so the next
+borrower gets the session the setup made. A SQLite `:memory:` database is
+capped at one connection, since each connection to it is a separate database;
+a nested borrow from it waits for the outer one. A borrower that times out
+gets an `SQLException` with SQLState `08001`, and one borrowing from a closed
+datasource gets `08003`.
+
+`jdbc.core/fetch`, `execute!`, `insert!` and the other one-shot operations,
+given a datasource, borrow a connection for the call and give it back.
+`prepared-statement` and `fetch-lazy` return objects tied to their connection,
+so borrow one with `with-open` for those:
+
+```clojure
+(with-open [conn (jdbc.core/connection db)]
+  (with-open [cursor (jdbc.core/fetch-lazy conn "select * from big")] ...))
+```
+
+### Extending the pool
+
+`db.pool` defines two protocols. `Connector` makes and recycles one kind of
+resource (`connect`, `valid?`, `reset`, `destroy`); `Pool` lends them
+(`acquire`, `release`, `close!`, `stats`). `db.pool/fixed-pool` is a `Pool`
+over any `Connector`, so a library with its own database or resource can pool
+it without the JDBC layer, and one with its own pooling strategy implements
+`Pool` and passes it as `:pool-fn`.
+
+A driver registered with `register-driver!` is pooled through three optional
+keys (see the table below): `:valid?` to detect a dead handle, `:in-transaction?`
+to catch a transaction opened with raw SQL, and `:max-pool-size` to cap a pool
+for specs that cannot share (as SQLite does for `:memory:`). Without them a
+connection is trusted to be alive and only shim-level transactions are rolled
+back.
 
 ## PostgreSQL value model
 
@@ -198,6 +265,9 @@ dbspec map is matched on `:subprotocol`, `:vendor` or `:dbtype` against
 | `:set-schema!` | optional, `(fn [handle schema] nil)`; without it `setSchema` does nothing |
 | `:set-isolation!` | optional, `(fn [handle level in-transaction?] nil)`, called with one of 1, 2, 4, 8; without it the level is only recorded |
 | `:get-isolation` | optional, `(fn [handle] level)`; without it `getTransactionIsolation` answers the last level set, or `:isolation` |
+| `:valid?` | optional, `(fn [handle] bool)`, whether a pooled idle handle can be reused; without it it is trusted |
+| `:in-transaction?` | optional, `(fn [handle] bool)`, whether a transaction is open however it began; a pool rolls it back on return |
+| `:max-pool-size` | optional, `(fn [uri-or-spec-map] n-or-nil)`, the most connections a pool for this spec may hold |
 
 ```clojure
 (db.jdbc-shim/register-driver! :mydb
@@ -211,6 +281,8 @@ dbspec map is matched on `:subprotocol`, `:vendor` or `:dbtype` against
 
 - `db.sqlite` / `db.pg` — the native drivers (jolt.ffi bindings).
 - `db.jdbc-shim` — the `java.sql` surface clojure.jdbc drives, over those drivers.
+- `db.pool` — the `Connector` and `Pool` protocols and `fixed-pool`.
+- `db.datasource` — plain and pooled datasources.
 - `db.jdbc` — the entry point: loads the shim, then clojure.jdbc on top of it.
 - `jdbc.core` — clojure.jdbc itself, pulled in as a dependency.
 - `next.jdbc` (+ `.sql`/`.prepare`/`.result-set`/`.transaction`) — the next.jdbc

@@ -10,7 +10,9 @@
             [jdbc.proto]
             [db.jdbc-shim :as shim]
             [db.pg]
-            [db.datasource :as ds]))
+            [db.datasource :as ds])
+  (:import [java.sql Connection]
+           [javax.sql DataSource]))
 
 (defn- threw? [f] (try (f) :returned (catch Exception _ :threw)))
 
@@ -144,7 +146,53 @@
     (check (label "plan on a spec, full reduce") n
            (reduce (fn [acc _] (inc acc)) 0 (nj/plan spec ["select x from ps"])))))
 
+(defn- foreign-checks
+  "A DataSource or Connection that is not one of ours (a test double, as a
+  reify or proxy) takes next.jdbc's transaction protocol through the
+  java.sql.Connection interface. Expected logs are next.jdbc 1.3.955's on the
+  JVM."
+  [check]
+  (let [log (atom [])
+        state (atom nil)
+        c (proxy [Connection] []
+            (getAutoCommit [] (:auto @state))
+            (getTransactionIsolation [] (:iso @state))
+            (isReadOnly [] (:ro @state))
+            (setAutoCommit [b] (swap! state assoc :auto b) (swap! log conj [:auto b]))
+            (setTransactionIsolation [i] (swap! state assoc :iso i) (swap! log conj [:iso i]))
+            (setReadOnly [b] (swap! state assoc :ro b) (swap! log conj [:ro b]))
+            (commit [] (swap! log conj :commit))
+            (rollback [] (swap! log conj :rollback))
+            (close [] (swap! log conj :close)))
+        src (reify DataSource (getConnection [_] (swap! log conj :open) c))
+        go (fn [f]
+             (reset! log [])
+             (reset! state {:auto true :iso 2 :ro false})
+             [(try (f) (catch Exception e [:err (ex-message e)])) @log])]
+    (check "transact on a foreign DataSource commits on the connection it opened"
+           [true [:open [:auto false] :commit [:auto true] :close]]
+           (go #(nj/transact src (fn [t] (identical? t c)))))
+    (check "transact on a foreign DataSource sets and restores :isolation and :read-only"
+           [:x [:open [:ro true] [:iso 8] [:ro true] [:auto false] :commit [:auto true] [:iso 2] [:ro true] :close]]
+           (go #(nj/transact src (fn [_] :x) {:isolation :serializable :read-only true})))
+    (check "transact :rollback-only rolls a foreign connection back"
+           [:x [:open [:auto false] :rollback [:auto true] :close]]
+           (go #(nj/transact src (fn [_] :x) {:rollback-only true})))
+    (check "transact on a foreign Connection leaves it open"
+           [:x [[:auto false] :commit [:auto true]]]
+           (go #(nj/transact c (fn [_] :x) {})))
+    (check "with-transaction on a foreign DataSource rolls back on a throw and rethrows"
+           [[:err "boom"] [:open [:auto false] :rollback [:auto true] :close]]
+           (go #(nj/with-transaction [_ src] (throw (ex-info "boom" {})))))
+    (check "with-transaction :isolation on a foreign DataSource is restored after a rollback"
+           [[:err "boom"] [:open [:iso 4] [:auto false] :rollback [:auto true] [:iso 2] :close]]
+           (go #(nj/with-transaction [_ src {:isolation :repeatable-read}] (throw (ex-info "boom" {})))))
+    (check "get-connection on a foreign DataSource answers its connection"
+           [true [:open :close]]
+           (go #(with-open [k (nj/get-connection src)] (identical? k c))))))
+
 (defn run [check]
+  (foreign-checks check)
   (println "next.jdbc surface over sqlite (:memory:)")
   (let [conn (nj/get-connection "sqlite::memory:")]
     (nj/execute! conn "create table t (id integer primary key, x integer)")

@@ -25,7 +25,7 @@
  :deps {io.github.yogthos/clojure.jdbc {:git/url "https://github.com/yogthos/clojure.jdbc.git"
                                         :git/sha "c88d77fd10b59aab487bdf7ecf4e8ecbcb2e3188"}
         io.github.jolt-lang/time {:git/url "https://github.com/jolt-lang/time.git"
-                                  :git/sha "598cf0503385614f7b03f308940346343d6ccd39"}}
+                                  :git/sha "1b74f7794a5c25d678d40da0000f947ba7b61fdb"}}
 
  ;; SQLite (libsqlite3) and PostgreSQL (libpq) are bound natively via jolt.ffi
  ;; (db.sqlite / db.pg). The shared libraries are declared below; jolt loads them

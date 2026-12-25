@@ -47,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constant name) and `:connection-test-query`.
 - `db.datasource/closed?`, `running?`, `suspended?`, `suspend!`, `resume!`,
   `metrics` and `pool-name`.
+- `next.jdbc/transact`, upstream's public function next to `with-transaction`.
+- A `javax.sql.DataSource` or `java.sql.Connection` that isn't one of this
+  library's (a caller's `reify` or `proxy`, as test doubles often are) works
+  with `get-datasource`, `get-connection`, `transact` and `with-transaction`.
+  The transaction runs through the Connection interface as next.jdbc's does,
+  `*nested-tx*` included. These used to fail with "No implementation of method:
+  :connection of protocol jdbc.proto/IConnection". `execute!` and `plan` still
+  need one of this library's connections.
+- `next.jdbc/get-connection` takes upstream's options map: `:read-only` and
+  `:auto-commit`.
 - The test run exits without waiting out the agent pool's 60 s keep-alive.
 
 ## [0.6.1] - 2026-12-10

@@ -22,7 +22,8 @@
             [db.jdbc-shim :as shim]
             [jdbc.core :as jc]
             [jdbc.proto :as proto]
-            [db.datasource :as ds]))
+            [db.datasource :as ds]
+            [next.jdbc.transaction :as tx]))
 
 (def ^:private normalize-spec ds/normalize-spec)
 
@@ -81,19 +82,51 @@
   [c]
   (proto/connection (conn-raw c)))
 
+;; A DataSource or Connection that is not one of ours: a caller's own
+;; implementation (a reify or proxy, as a test double often is). It is driven
+;; through the java.sql interfaces, as next.jdbc drives any JDBC object.
+(defn- foreign-datasource? [x]
+  (and (not (ds/datasource? x)) (instance? javax.sql.DataSource x)))
+(defn- foreign-connection? [x]
+  (and (instance? java.sql.Connection x)
+       (not (and (jolt.host/table? x) (= (jolt.host/ref-get x :jolt/type) conn-tag)))))
+
 (defn get-datasource
-  "spec -> datasource (db.datasource). Idempotent on datasources."
+  "spec -> datasource (db.datasource). Any DataSource is answered as it is."
   [spec]
-  (if (ds/datasource? spec) spec (ds/open-datasource (normalize-spec spec))))
+  (if (or (ds/datasource? spec) (foreign-datasource? spec))
+    spec
+    (ds/open-datasource (normalize-spec spec))))
+
+(defn- with-options
+  "Set the :auto-commit and :read-only asked for on the java.sql.Connection
+  con, just opened, and answer opened. Closes opened if con refuses."
+  [opened ^java.sql.Connection con opts]
+  (try
+    (when (contains? opts :auto-commit) (.setAutoCommit con (boolean (:auto-commit opts))))
+    (when (contains? opts :read-only) (.setReadOnly con (boolean (:read-only opts))))
+    opened
+    (catch Throwable t
+      (try (.close opened) (catch Exception _ nil))
+      (throw t))))
+
+(defn- open-foreign [^javax.sql.DataSource src opts]
+  (let [c (.getConnection src)]
+    (with-options c c opts)))
 
 (defn get-connection
   "Open a connection from a db-spec or a datasource, or return one that is
-  already a wrapped connection (idempotent)."
-  [spec]
-  (cond
-    (instance? java.sql.Connection spec) spec
-    (ds/datasource? spec) (wrap-conn (ds/acquire spec))
-    :else (wrap-conn (jc/connection (normalize-spec spec)))))
+  already a connection (idempotent). Options, for a connection opened here:
+  :auto-commit and :read-only."
+  ([spec] (get-connection spec {}))
+  ([spec opts]
+   (cond
+     (instance? java.sql.Connection spec) spec
+     (foreign-datasource? spec) (open-foreign spec opts)
+     :else (let [w (wrap-conn (if (ds/datasource? spec)
+                                (ds/acquire spec)
+                                (jc/connection (normalize-spec spec))))]
+             (with-options w (shim-of w) opts)))))
 
 (defn call-with-connection
   "Run f with a wrapped connection for `connectable`. A datasource or a bare
@@ -102,7 +135,8 @@
   [connectable f]
   (cond
     (instance? java.sql.Connection connectable) (f connectable)
-    (or (ds/datasource? connectable) (string? connectable) (map? connectable))
+    (or (ds/datasource? connectable) (foreign-datasource? connectable)
+        (string? connectable) (map? connectable))
     (let [w (get-connection connectable)]
       (try (f w) (finally (.close w))))
     :else (f (wrap-conn connectable))))          ; a raw jdbc.core connection
@@ -227,11 +261,63 @@
            (into [] (mapcat (fn [{:keys [labels rows]}] (rows->maps labels rows))) res)
            :else (mapv :count res)))))))
 
-(defn transact*
-  "Run (f tx-connection) in a transaction on the connectable. Options:
-  :isolation (a next.jdbc keyword, becomes clojure.jdbc's :isolation-level),
-  :read-only, :rollback-only. Nested calls become savepoints (jdbc.core)."
-  [connectable f opts]
+(def ^:private ^:dynamic *foreign-tx*
+  "Whether a transaction on a foreign connection is running."
+  false)
+
+(defn- run-foreign
+  "next.jdbc's transaction over a foreign java.sql.Connection: set the
+  isolation and read-only asked for, turn autocommit off, commit (or roll back
+  on :rollback-only or a throw), then put back what was there."
+  [^java.sql.Connection con f opts]
+  (let [iso (:isolation opts)
+        ro (:read-only opts)
+        old-ac (.getAutoCommit con)
+        old-iso (.getTransactionIsolation con)
+        old-ro (.isReadOnly con)
+        ;; turning autocommit back on commits, so after a rollback that failed
+        ;; it stays off: the work must not land after all
+        restore-ac? (volatile! true)
+        rollback! (fn []
+                    (vreset! restore-ac? false)
+                    (.rollback con)
+                    (vreset! restore-ac? true))]
+    (when iso (.setTransactionIsolation con (ds/isolation-levels iso)))
+    (when ro (.setReadOnly con true))
+    (.setAutoCommit con false)
+    (try
+      (let [r (f con)]
+        (if (:rollback-only opts) (rollback!) (.commit con))
+        r)
+      (catch Throwable t
+        (try (rollback!)
+             (catch Throwable rb
+               (throw (ex-info (str "Rollback failed handling \"" (ex-message t) "\"")
+                               {:rollback rb :handling t}))))
+        (throw t))
+      (finally
+        ;; a failure in here must not replace the result or the error
+        (when @restore-ac?
+          (try (.setAutoCommit con old-ac) (catch Exception _ nil)))
+        (when iso
+          (try (.setTransactionIsolation con old-iso) (catch Exception _ nil)))
+        (when ro
+          (try (.setReadOnly con old-ro) (catch Exception _ nil)))))))
+
+(defn- transact-foreign
+  "Run (f con) in a transaction on a foreign connection. There are no
+  savepoints here, so a nested one is what next.jdbc.transaction/*nested-tx*
+  says, as upstream."
+  [con f opts]
+  (if (or (not *foreign-tx*) (= :allow tx/*nested-tx*))
+    (binding [*foreign-tx* true] (run-foreign con f opts))
+    (case tx/*nested-tx*
+      :ignore (f con)
+      :prohibit (throw (IllegalStateException. "Nested transactions are prohibited"))
+      (throw (IllegalArgumentException.
+              (str "*nested-tx* (" tx/*nested-tx* ") was not :allow, :ignore, or :prohibit"))))))
+
+(defn- transact-own [connectable f opts]
   (call-with-connection connectable
     (fn [w]
       (jc/atomic-apply
@@ -242,6 +328,24 @@
        (cond-> {}
          (:isolation opts) (assoc :isolation-level (:isolation opts))
          (contains? opts :read-only) (assoc :read-only (:read-only opts)))))))
+
+(defn transact*
+  "Run (f tx-connection) in a transaction on the connectable. Options:
+  :isolation (a next.jdbc keyword, becomes clojure.jdbc's :isolation-level),
+  :read-only, :rollback-only. Nested calls become savepoints (jdbc.core)."
+  [connectable f opts]
+  (cond
+    (foreign-datasource? connectable)
+    (let [con (open-foreign connectable opts)]
+      (try (transact-foreign con f opts) (finally (.close con))))
+    (foreign-connection? connectable) (transact-foreign connectable f opts)
+    :else (transact-own connectable f opts)))
+
+(defn transact
+  "Run (f tx-connection) in a transaction on the transactable, as next.jdbc's
+  transact does. opts as transact*."
+  ([transactable f] (transact* transactable f {}))
+  ([transactable f opts] (transact* transactable f (or opts {}))))
 
 (defmacro with-transaction
   "(with-transaction [t-con connectable opts?] body...) — run body in a

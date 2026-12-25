@@ -155,8 +155,8 @@
     :read-only
     :transaction-isolation})
 
-(def ^:private isolation-levels
-  "The four levels, by the keyword jdbc.core takes and by the int
+(def isolation-levels
+  "The transaction isolation levels, by the keyword jdbc.core takes and by the int
   java.sql.Connection names."
   {:none 0 :read-uncommitted 1 :read-committed 2 :repeatable-read 4 :serializable 8})
 

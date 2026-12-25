@@ -20,12 +20,14 @@
         (catch Exception e (or (:jdbc/pool (ex-data e)) :threw))))
 
 (defn- fake-connector
-  "A Connector whose resources are numbered maps; `log` records every call."
-  [log & {:keys [valid? reset fail-connect]}]
+  "A Connector whose resources are numbered maps; `log` records every call.
+  :connect-delay makes each connect take that long, to widen a race."
+  [log & {:keys [valid? reset fail-connect connect-delay]}]
   (let [n (atom 0)]
     (reify pool/Connector
       (connect [_]
         (when (and fail-connect (fail-connect)) (throw (ex-info "connect refused" {})))
+        (when connect-delay (Thread/sleep connect-delay))
         (let [r {:id (swap! n inc)}] (swap! log conj [:connect (:id r)]) r))
       (valid? [_ r] (if valid? (valid? r) true))
       (reset [_ r] (swap! log conj [:reset (:id r)]) (if reset (reset r) true))
@@ -38,6 +40,24 @@
   [opts]
   (try (pool/fixed-pool (fake-connector (atom [])) opts) nil
        (catch IllegalArgumentException e (ex-message e))))
+
+(defn- within
+  "Poll ok? every 2 ms for up to ms; answers what it last answered, so pass a
+  predicate that is nil or false until the housekeeper has done its work (a
+  count is truthy at zero). For a state the housekeeper reaches on its own
+  schedule."
+  [ms ok?]
+  (let [end (+ (System/nanoTime) (* 1000000 ms))]
+    (loop []
+      (let [v (ok?)]
+        (if (or v (>= (System/nanoTime) end))
+          v
+          (do (Thread/sleep 2) (recur)))))))
+
+(defn- ids-of
+  "The resource ids the log records under event, in order."
+  [log event]
+  (mapv second (filter #(= event (first %)) @log)))
 
 (defn- option-checks [check]
   (println "pool options")
@@ -177,6 +197,173 @@
     (check "every resource came back" 0 (:in-use (pool/stats p)))
     (pool/close! p)))
 
+(defn- housekeeper-checks [check]
+  (println "the housekeeper")
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "top" :maximum-pool-size 3 :minimum-idle 2
+                            :housekeeping-period-ms 5})]
+    (check ":minimum-idle resources are opened without an acquire" 2
+           (within 1000 #(when (<= 2 (count-of log :connect)) (count-of log :connect))))
+    (check "and sit idle in the pool" 2 (within 1000 #(when (= 2 (:idle (pool/stats p))) 2)))
+    (check "which takes a housekeeper thread" true (:housekeeping (pool/metrics p)))
+    (pool/close! p)
+    (check "and close! stops it" false (:housekeeping (pool/metrics p))))
+
+  (let [log (atom [])
+        refuse (atom false)
+        p (pool/fixed-pool (fake-connector log :reset (fn [_] (not @refuse)))
+                           {:pool-name "refill" :maximum-pool-size 2 :minimum-idle 2
+                            :housekeeping-period-ms 5})]
+    (within 1000 #(= 2 (:idle (pool/stats p))))
+    (let [[a b] (vec (doall (repeatedly 2 #(pool/acquire p 1000))))]
+      (reset! refuse true)
+      (pool/release p a)
+      (reset! refuse false)
+      (pool/release p b)
+      (check "a resource lost is replaced to hold :minimum-idle" 3
+             (within 1000 #(when (<= 3 (count-of log :connect)) (count-of log :connect))))
+      (check "and the pool is full again" 2 (within 1000 #(when (= 2 (:idle (pool/stats p))) 2))))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "evict" :maximum-pool-size 4 :minimum-idle 1
+                            :idle-timeout 20 :housekeeping-period-ms 5})]
+    (let [rs (doall (repeatedly 3 #(pool/acquire p 1000)))]
+      (doseq [r rs] (pool/release p r)))
+    (check "resources idle past :idle-timeout are retired without a borrower, down to :minimum-idle"
+           [2 1]
+           (within 1500 #(when (= 2 (count-of log :destroy))
+                           [(count-of log :destroy) (:idle (pool/stats p))])))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "shrink" :maximum-pool-size 3
+                            :idle-timeout 20 :housekeeping-period-ms 5})]
+    (let [rs (doall (repeatedly 3 #(pool/acquire p 1000)))]
+      (doseq [r rs] (pool/release p r)))
+    (check "with no :minimum-idle the pool empties itself"
+           [3 {:open 0 :idle 0 :in-use 0 :validating 0}]
+           (within 1500 #(when (= 3 (count-of log :destroy))
+                           [(count-of log :destroy)
+                            (select-keys (pool/stats p) [:open :idle :in-use :validating])])))
+    (check "and the housekeeper lets go of an empty pool" true
+           (within 1500 #(not (:housekeeping (pool/metrics p)))))
+    (check "lending again wakes a new one" true
+           (do (pool/release p (pool/acquire p 1000))
+               (within 1500 #(:housekeeping (pool/metrics p)))))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "mortal" :maximum-pool-size 2 :minimum-idle 1
+                            :max-lifetime 40 :housekeeping-period-ms 5})]
+    (within 1000 #(= 1 (:idle (pool/stats p))))
+    (check "a resource past :max-lifetime is replaced without a borrower" true
+           (boolean (within 1500 #(when (<= 2 (count-of log :connect)) true))))
+    (check "the expired one is closed" true (within 1500 #(when (pos? (count-of log :destroy)) true)))
+    (check "and the pool still holds :minimum-idle" 1 (within 1000 #(when (= 1 (:idle (pool/stats p))) 1)))
+    (pool/close! p))
+
+  (let [log (atom [])
+        dead (atom false)
+        p (pool/fixed-pool (fake-connector log :valid? (fn [_] (not @dead)))
+                           {:pool-name "keepalive" :maximum-pool-size 1 :minimum-idle 1
+                            :validate-after-ms 0 :keepalive-time 20 :housekeeping-period-ms 5})]
+    (within 1000 #(= 1 (:idle (pool/stats p))))
+    (check "a live idle resource is left alone" 0 (count-of log :destroy))
+    (reset! dead true)
+    (check "one that fails its keepalive is replaced before a borrower asks" true
+           (boolean (within 1500 #(when (<= 2 (count-of log :connect)) true))))
+    (reset! dead false)
+    (check "and it counts as a validation failure" true
+           (pos? (:validation-failures (pool/metrics p))))
+    (check "with no error for the housekeeper" 0 (:housekeeper-errors (pool/metrics p)))
+    (pool/close! p))
+
+  (let [log (atom [])
+        down (atom true)
+        p (pool/fixed-pool (fake-connector log :fail-connect #(deref down))
+                           {:pool-name "outage" :maximum-pool-size 1 :minimum-idle 1
+                            :housekeeping-period-ms 5})]
+    (Thread/sleep 60)
+    (check "a database refusing connections is no error for the housekeeper"
+           [true true 0]
+           [(:housekeeping (pool/metrics p))
+            (pos? (:connect-failed (pool/metrics p)))
+            (:housekeeper-errors (pool/metrics p))])
+    (reset! down false)
+    (check "and it keeps trying until the database answers" 1
+           (within 1500 #(when (= 1 (:idle (pool/stats p))) 1)))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "quiet" :idle-timeout 0 :max-lifetime 0})]
+    (pool/release p (pool/acquire p))
+    (check "a pool with nothing to retire or report runs no housekeeper" false
+           (:housekeeping (pool/metrics p)))
+    (check "and still lends" 1 (:id (pool/acquire p 1000)))
+    (pool/close! p))
+
+  ;; The stretch is only observable once a lifetime has passed, which is too
+  ;; long to wait for, so it is read off the entry a lifetime is written into.
+  (let [stretch (fn [max-lifetime]
+                  (let [t 1000
+                        e (#'pool/entry-for {:max-lifetime max-lifetime} :r t)]
+                    (- (:expires-at e) (:born e))))
+        exact (vec (repeatedly 20 #(stretch 10000)))
+        long (vec (repeatedly 40 #(stretch 60000)))]
+    (check "a lifetime of ten seconds or less is kept exactly" (vec (repeat 20 10000)) exact)
+    (check "a longer one is never shortened, nor stretched past 2.5%" true
+           (every? (fn [d] (and (<= 60000 d) (< d 61500))) long))
+    (check "and some of them are stretched" true (boolean (some #(> % 60000) long))))
+
+  ;; Under light traffic the same resource is lent again and again and the
+  ;; others age out, instead of all taking turns and none ever standing idle
+  ;; long enough to be retired.
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "hot" :maximum-pool-size 3
+                            :idle-timeout 30 :housekeeping-period-ms 5})]
+    (let [rs (doall (repeatedly 3 #(pool/acquire p 1000)))]
+      ;; returned 2 ms apart, so the last is unambiguously the most recent
+      (doseq [r rs]
+        (pool/release p r)
+        (Thread/sleep 2))
+      (let [lent (vec (for [_ (range 12)]
+                        (let [r (pool/acquire p 1000)]
+                          (pool/release p r)
+                          (Thread/sleep 3)
+                          (:id r))))]
+        (check "the resource returned last is the one lent again" 1 (count (set lent)))
+        (within 1500 #(when (<= 2 (count-of log :destroy)) true))
+        (check "while the others age out, not it" true
+               (not (some #{(first lent)} (take 2 (ids-of log :destroy)))))))
+    (pool/close! p))
+
+  ;; The race the queue core exists for: the housekeeper and the borrowers each
+  ;; hold a slot while they connect, so neither can overshoot the other.
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log :connect-delay 15)
+                           {:pool-name "race" :maximum-pool-size 2 :minimum-idle 2
+                            :housekeeping-period-ms 5})
+        done (doall (for [_ (range 8)]
+                      (future (dotimes [_ 10]
+                                (let [r (pool/acquire p 2000)]
+                                  (Thread/sleep 1)
+                                  (pool/release p r)))
+                              :ok)))]
+    (check "borrowers racing a slow top-up all finish" (vec (repeat 8 :ok))
+           (vec (map #(deref % 10000 :hung) done)))
+    (check "and the pool never grows past :maximum-pool-size" true
+           (<= (count-of log :connect) 2))
+    (check "with nothing stuck" {:in-use 0 :validating 0}
+           (select-keys (pool/stats p) [:in-use :validating]))
+    (pool/close! p)))
+
 (defn- tmp-db [nm]
   (let [f (str (System/getProperty "java.io.tmpdir") "/jolt-db-pool-" nm ".db")]
     (.delete (java.io.File. f))
@@ -277,6 +464,11 @@
     (check "a pooled :memory: database is one connection, so it persists" [{:x 1}]
            (nj/execute! d ["select x from m"]))
     (check "its pool is capped at one" 1 (:maximum-pool-size (ds/stats d)))
+    (ds/close-datasource d))
+
+  (let [d (ds/pooled-datasource "sqlite::memory:" {:minimum-idle 3})]
+    (check "a driver's cap bounds :minimum-idle too" [1 1]
+           ((juxt :maximum-pool-size :minimum-idle) (ds/stats d)))
     (ds/close-datasource d))
 
   (doseq [sql ["pragma cache_size = -99" ["pragma cache_size = -99"]]]
@@ -383,6 +575,7 @@
 (defn run [check]
   (option-checks check)
   (generic-checks check)
+  (housekeeper-checks check)
   (sqlite-checks check)
   (driver-hook-checks check)
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]

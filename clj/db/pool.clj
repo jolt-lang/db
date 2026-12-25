@@ -87,9 +87,10 @@
   "The counter an event counts under, or nil when it is not counted."
   [event]
   (case event
-    :leak :leaks
-    (:created :retired :acquired :released :timeouts :validation-failures
-     :validation-timeouts :housekeeper-errors :connect-failed) event
+    :leak                :leaks
+    :validation-failed   :validation-failures
+    :validation-timeout  :validation-timeouts
+    (:created :retired :acquired :released :timeouts :housekeeper-errors :connect-failed) event
     nil))
 
 (defn- non-neg-int? [x] (and (integer? x) (not (neg? x))))
@@ -675,7 +676,9 @@
           (report-leak _ (leak-report _ entry t :leak-returned)))
         (if (or closed over (not (try (reset connector r) (catch Exception _ false))))
           (retire! _ entry (cond closed :closed over :lifetime :else :reset-refused))
-          (return-entry! _ (dissoc entry :acquired-at :thread :frames :leak-due :leak-reports)))))
+          ;; idle from now: until this moment it was anything but
+          (return-entry! _ (assoc (dissoc entry :acquired-at :thread :frames :leak-due :leak-reports)
+                                  :returned (now-ms))))))
     nil)
   (close! [p]
     (locking guard

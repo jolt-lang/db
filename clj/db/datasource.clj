@@ -183,23 +183,25 @@
    :connection-init-sql sql-list?
    :init ifn?
    :connection-test-query string?
-   :auto-commit #(or (nil? %) (boolean? %))
-   :read-only #(or (nil? %) (boolean? %))
+   :auto-commit boolean?
+   :read-only boolean?
    :transaction-isolation #(some? (isolation-level %))})
 
 (defn check-options
   "Throw IllegalArgumentException unless every key of `opts` is the pool's
   (db.pool/option-keys) or one of datasource-option-keys, with a value of the
-  right shape. A key renamed before 0.7.0 is reported with its new name. The
-  pool's own options are checked by the pool. Returns nil."
+  right shape; nil is as good as leaving one of the latter out. A key renamed
+  before 0.7.0 is reported with its new name. With a :pool-fn, any other key is
+  passed on to it. The pool's own options are checked by the pool. Returns nil."
   [opts]
   (doseq [[k v] opts]
-    (when-not (or (contains? datasource-option-keys k) (contains? pool/option-keys k))
+    (when-not (or (contains? datasource-option-keys k) (contains? pool/option-keys k)
+                  (and (:pool-fn opts) (not (contains? pool/renamed-options k))))
       (throw (IllegalArgumentException.
               (str "unknown datasource option " k
                    (when-let [now (pool/renamed-options k)] (str ": renamed to " now))))))
     (when-let [ok (datasource-value-checks k)]
-      (when-not (ok v)
+      (when-not (or (nil? v) (ok v))
         (throw (IllegalArgumentException. (str k " has an invalid value: " (pr-str v)))))))
   nil)
 

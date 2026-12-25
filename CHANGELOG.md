@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   → `:maximum-pool-size`, `:acquire-timeout-ms` → `:connection-timeout`,
   `:max-idle-ms` → `:idle-timeout`, `:max-lifetime-ms` → `:max-lifetime`,
   `:init-sql` → `:connection-init-sql`. The old names are refused with the new
-  one in the message rather than ignored. `:idle-timeout 0` and
+  one in the message rather than ignored, and so are unknown ones (a `:pool-fn`
+  is handed those) and a `:validate-after-ms` of nil. `:idle-timeout 0` and
   `:max-lifetime 0` mean never, as in HikariCP. `stats` carries `:pool-name`,
   `:minimum-idle`, `:validating`, `:waiting`, `:suspended` and `:closed`, and
   `:max-size` is now `:maximum-pool-size`.
@@ -25,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `:minimum-idle` and a housekeeper thread. With `:minimum-idle` above 0 the
-  pool opens that many connections at start and keeps them open; the housekeeper
+  pool opens that many connections at start and keeps that many idle beside the
+  borrowed ones, up to `:maximum-pool-size`; the housekeeper
   retires connections past `:max-lifetime` and idle ones past `:idle-timeout`
   down to `:minimum-idle` (long lifetimes are spread by up to 2.5%), re-checks
   idle connections after `:keepalive-time`, tops the pool back up when

@@ -43,7 +43,8 @@
    :minimum-idle 0
    ;; how long a borrower waits for a resource
    :connection-timeout 30000
-   ;; the most a borrower waits for valid? to answer; 0 waits for as long as it takes
+   ;; the most a borrower waits for valid? to answer; 0 waits for as long as it
+   ;; takes. Left out, it is kept below a shorter :connection-timeout
    :validation-timeout 5000
    ;; retire a resource that has sat idle this long, but never so many that
    ;; fewer than :minimum-idle are left; 0 or nil never
@@ -125,6 +126,17 @@
       (throw (IllegalArgumentException. (str k " has an invalid value: " (pr-str v))))))
   nil)
 
+(def ^:private validation-floor
+  "A :validation-timeout up to this is fine with any :connection-timeout: less
+  would find a live resource dead for answering at network speed. HikariCP's
+  least validation timeout."
+  250)
+
+(defn- default-validation-timeout
+  "The :validation-timeout of a pool not given one."
+  [connection-timeout]
+  (min (:validation-timeout defaults) (max validation-floor (dec connection-timeout))))
+
 (defn check-config
   "Throw IllegalArgumentException when a complete set of options, defaults
   included, contradicts itself. Returns nil."
@@ -134,7 +146,7 @@
     (throw (IllegalArgumentException.
             (str ":minimum-idle (" minimum-idle ") is above :maximum-pool-size ("
                  maximum-pool-size ")"))))
-  (when (and (pos? validation-timeout) (>= validation-timeout connection-timeout))
+  (when (and (> validation-timeout validation-floor) (>= validation-timeout connection-timeout))
     (throw (IllegalArgumentException.
             (str ":validation-timeout (" validation-timeout
                  ") must be less than :connection-timeout (" connection-timeout ")"))))
@@ -181,23 +193,20 @@
 (defn- life-over? [entry t]
   (and (:expires-at entry) (>= t (:expires-at entry))))
 
-(defn- idle-since [entry]
+(defn- untouched-since
+  "When entry was last returned or found alive."
+  [entry]
   (max (or (:returned entry) 0) (or (:checked-at entry) 0)))
 
 (defn- idle-too-long?
   [{:keys [idle-timeout]} entry t]
-  (and idle-timeout (pos? idle-timeout) (>= (- t (idle-since entry)) idle-timeout)))
+  ;; from its return, not from a keepalive check: those would put it off for good
+  (and idle-timeout (pos? idle-timeout) (>= (- t (:returned entry)) idle-timeout)))
 
 (defn- idle-entries
   "The idle entries on offer, oldest first."
   [p]
   (into [] (filter map?) (.toArray ^LinkedBlockingQueue (:offers p))))
-
-(defn- open-count
-  "Resources in the pool or being checked, borrowed or not."
-  [p]
-  (let [{:keys [in-use probing]} @(:state p)]
-    (+ (count in-use) (count probing) (count (idle-entries p)))))
 
 (defn- take-in-use
   "Remove r's entry from :in-use and return it. Matched by identity, so two
@@ -224,11 +233,11 @@
   (when-let [counter (counter-of event)]
     (swap! (:state p) update-in [:counters counter] (fnil inc 0)))
   (when-let [f (:metrics-tracker (:opts p))]
-    (try (f event info) (catch Exception _ nil)))
+    (try (f event info) (catch Throwable _ nil)))
   nil)
 
 (defn- destroy-quietly [connector r]
-  (try (destroy connector r) (catch Exception _ nil))
+  (try (destroy connector r) (catch Throwable _ nil))
   nil)
 
 (defn- discard!
@@ -300,17 +309,23 @@
     (track p :created {:resource r})
     (hand-out p (entry-for (:opts p) r (now-ms)) frames)))
 
+(defn- end-check! [p entry]
+  (swap! (:state p) update :probing without-entry entry)
+  nil)
+
 (defn- start-check
   "Ask the connector whether entry's resource is usable, on a thread of its
-  own. Whichever of the pool and that thread first moves `owner` off :waiting
-  owns the outcome: the thread delivers it to `box`, or, finding the pool has
-  given up on the check, disposes of the resource itself."
+  own. The entry counts as :probing until the check ends. Whichever of the pool
+  and that thread first moves `owner` off :waiting owns the outcome: the thread
+  delivers it to `box`, or, finding the pool has given up on the check,
+  disposes of the resource itself."
   [p entry box owner]
   (let [{:keys [connector opts]} p]
+    (swap! (:state p) update :probing conj entry)
     (doto (Thread.
            (fn []
              (let [outcome (try (if (valid? connector (:res entry)) :ok :dead)
-                                 (catch Exception _ :dead))]
+                                 (catch Throwable _ :dead))]
                (if (compare-and-set! owner :waiting :done)
                  (deliver box outcome)
                  (given-up! p entry)))))
@@ -324,7 +339,7 @@
   slot back, now that the driver call has returned. Closing a handle while a
   call may still be inside the driver would free it under that call."
   [p entry]
-  (swap! (:state p) update :probing without-entry entry)
+  (end-check! p entry)
   (retire! p entry :validation-timeout))
 
 (defn- await-check
@@ -334,16 +349,16 @@
   [p entry box owner ms]
   (let [outcome (if ms (deref box (max 0 ms) ::timeout) (deref box))]
     (if (not= outcome ::timeout)
-      outcome
+      (do (end-check! p entry) outcome)
       (do
-        (swap! (:state p) update :probing conj entry)
-        ;; visible again as one being checked, so looked after again too
+        ;; a housekeeper that looked as the entry left the queue found the pool
+        ;; empty and let go of it
         (ensure-housekeeper! p)
         (if (compare-and-set! owner :waiting :given-up)
           (do (track p :validation-timeout {:resource (:res entry)}) :timeout)
           ;; it answered in the meantime: take the answer, reading it as dead
           ;; should it somehow never arrive, rather than wait on it for good
-          (do (swap! (:state p) update :probing without-entry entry)
+          (do (end-check! p entry)
               (deref box 1000 :dead)))))))
 
 (defn- check-idle
@@ -354,8 +369,10 @@
       (let [box (promise) owner (atom :waiting)]
         (start-check p entry box owner)
         (await-check p entry box owner validation-timeout))
-      (try (if (valid? (:connector p) (:res entry)) :ok :dead)
-           (catch Exception _ :dead)))))
+      (do (swap! (:state p) update :probing conj entry)
+          (try (if (valid? (:connector p) (:res entry)) :ok :dead)
+               (catch Throwable _ :dead)
+               (finally (end-check! p entry)))))))
 
 (defn- take-offer
   "Take an item off the queue: nil when another thread got there first. An
@@ -390,7 +407,8 @@
       (let [remaining (- deadline (now-ms))]
         (when (pos? remaining)
           (swap! (:waiters p) inc)
-          (try (.poll ^LinkedBlockingQueue (:offers p) remaining TimeUnit/MILLISECONDS)
+          (try (when-not (:closed @(:state p)) ; close! may have counted the waiters already
+                 (.poll ^LinkedBlockingQueue (:offers p) remaining TimeUnit/MILLISECONDS))
                (finally (swap! (:waiters p) dec)))))))
 
 (defn- assert-open [p]
@@ -417,11 +435,13 @@
           t (now-ms)
           item (poll-offer p deadline)]
       (cond
-        (= item closed-token) (assert-open p)
+        ;; close! overtook this borrower, whatever it was given
+        (:closed @(:state p))
+        (do (when (map? item) (discard! p item :closed))
+            (assert-open p))
 
         (nil? item)
         (let [waited (- (now-ms) started)]
-          (assert-open p)
           (track p :timeouts {:waited-ms waited})
           (throw (pool-error (str (:pool-name opts) " - resource is not available, request timed out after "
                                   waited " ms (maximum-pool-size " (:maximum-pool-size opts) ")")
@@ -479,7 +499,7 @@
 
 (defn- report-leak [p report]
   (let [f (or (:on-leak (:opts p)) print-leak)]
-    (try (f report) (catch Exception _ nil)))
+    (try (f report) (catch Throwable _ nil)))
   (track p (:event report) report)
   nil)
 
@@ -492,10 +512,13 @@
       (doseq [entry (:in-use @(:state p))
               :when (and (:leak-due entry) (>= t (:leak-due entry)))]
         ;; due again a threshold after this report was due, so the reports keep
-        ;; the threshold's cadence however late the housekeeper came
-        (let [reported (-> entry
+        ;; the threshold's cadence however late the housekeeper came; the ones
+        ;; it missed altogether are skipped
+        (let [missed (quot (- t (:leak-due entry)) leak-detection-threshold)
+              reported (-> entry
                            (update :leak-reports (fnil inc 0))
-                           (assoc :leak-due (+ (:leak-due entry) leak-detection-threshold)))]
+                           (assoc :leak-due (+ (:leak-due entry)
+                                               (* (inc missed) leak-detection-threshold))))]
           ;; recorded first, so the report carries its own number
           (swap! (:state p)
                  (fn [s]
@@ -512,7 +535,7 @@
         {:keys [minimum-idle]} opts
         t (now-ms)
         entries (idle-entries p)
-        over (max 0 (- (count entries) minimum-idle))
+        over (max 0 (- (count (remove #(life-over? % t) entries)) minimum-idle))
         doomed (loop [es entries idle-evicted 0 acc []]
                  (if-let [e (first es)]
                    (if (life-over? e t)
@@ -534,26 +557,30 @@
         t (now-ms)]
     (when (pos? keepalive-time)
       (let [due (into []
-                      (comp (filter #(>= (- t (idle-since %)) keepalive-time))
+                      (comp (filter #(>= (- t (untouched-since %)) keepalive-time))
                             (keep #(when (take-offer p %) %)))
                       (idle-entries p))]
         ;; all the checks start together, so a slow one costs the others none
         ;; of their timeout
-        (doseq [e due]
-          (let [box (promise) owner (atom :waiting)]
-            (start-check p e box owner)
-            (case (await-check p e box owner validation-timeout)
-              :ok (return-entry! p (assoc e :checked-at t))
-              :dead (do (track p :validation-failed {:resource (:res e)})
-                        (retire! p e :dead))
-              :timeout nil)))))))
+        (doseq [[e box owner] (mapv (fn [e]
+                                      (let [box (promise) owner (atom :waiting)]
+                                        (start-check p e box owner)
+                                        [e box owner]))
+                                    due)]
+          (case (await-check p e box owner
+                             (when (pos? validation-timeout)
+                               (- validation-timeout (- (now-ms) t))))
+            :ok (return-entry! p (assoc e :checked-at (now-ms)))
+            :dead (do (track p :validation-failed {:resource (:res e)})
+                      (retire! p e :dead))
+            :timeout nil))))))
 
 (defn- open-idle!
   "Open a resource for a slot the housekeeper took, to leave it idle in the
   pool. nil when the connect failed; the slot goes back either way."
   [p]
   (let [r (try (connect (:connector p))
-               (catch Exception e
+               (catch Throwable e
                  (track p :connect-failed {:error e})
                  (when-not (:closed @(:state p))
                    (.offer ^LinkedBlockingQueue (:offers p) slot))
@@ -564,23 +591,18 @@
       true)))
 
 (defn- fill!
-  "Open resources until :minimum-idle are in the pool. A connect that fails is
-  not tried again until the next pass, so a database that is down is not
-  hammered."
+  "Open resources until :minimum-idle are idle, as far as there are free slots.
+  A connect that fails is not tried again until the next pass, so a database
+  that is down is not hammered."
   [p]
-  (let [{:keys [opts]} p
-        {:keys [minimum-idle maximum-pool-size]} opts]
-    (when (pos? minimum-idle)
-      (loop [tries 0]
-        (when (and (< tries maximum-pool-size)
-                   (< (open-count p) minimum-idle)
-                   (not (:closed @(:state p))))
-          (let [item (.poll ^LinkedBlockingQueue (:offers p) 0 TimeUnit/MILLISECONDS)]
-            (cond
-              (nil? item) nil
-              (= item slot) (when (open-idle! p) (recur (inc tries)))
-              (map? item) (do (.offer ^LinkedBlockingQueue (:offers p) item) (recur (inc tries)))
-              :else nil)))))))
+  (let [{:keys [minimum-idle maximum-pool-size]} (:opts p)]
+    (loop [tries 0]
+      (when (and (< tries maximum-pool-size)
+                 (< (count (idle-entries p)) minimum-idle)
+                 (not (:closed @(:state p)))
+                 (take-offer p slot)
+                 (open-idle! p))
+        (recur (inc tries))))))
 
 (defn- housekeeper-pass [p]
   (try
@@ -589,17 +611,17 @@
       (keep-alive! p)
       (fill! p)
       (report-leaks! p))
-    (catch Exception e
+    (catch Throwable e
       ;; one bad pass must not take the thread down with it
       (track p :housekeeper-errors {:error e}))))
 
 (defn- wake-after
   "How long the housekeeper may sleep: until the next leak report is due, or a
-  whole period."
+  whole period. A suspended pool reports nothing until resume! wakes it."
   [p]
   (let [{:keys [housekeeping-period-ms leak-detection-threshold]} (:opts p)
         t (now-ms)
-        due (when (pos? leak-detection-threshold)
+        due (when (and (pos? leak-detection-threshold) (not (:suspended @(:state p))))
               (seq (keep :leak-due (:in-use @(:state p)))))]
     (max 1 (min housekeeping-period-ms
                 (if due (- (apply min due) t) housekeeping-period-ms)))))
@@ -700,7 +722,7 @@
         (track _ :released {:resource r :held-ms (- t (or (:acquired-at entry) t))})
         (when (pos? (or (:leak-reports entry) 0))
           (report-leak _ (leak-report _ entry t :leak-returned)))
-        (if (or closed over (not (try (reset connector r) (catch Exception _ false))))
+        (if (or closed over (not (try (reset connector r) (catch Throwable _ false))))
           (retire! _ entry (cond closed :closed over :lifetime :else :reset-refused))
           ;; idle from now: until this moment it was anything but
           (return-entry! _ (assoc (dissoc entry :acquired-at :thread :frames :leak-due :leak-reports)
@@ -751,6 +773,7 @@
       (when-let [resume (:resume @state)]
         (swap! state assoc :suspended false :resume nil)
         (deliver resume :resumed)
+        (wake-housekeeper! p)
         (track p :resumed {:pool-name (:pool-name opts)})))
     (:suspended @state)))
 
@@ -777,7 +800,9 @@
     :connection-timeout           how long a borrower waits for a resource
                                   before it throws (30000)
     :validation-timeout           the most a borrower waits for valid? to
-                                  answer (5000; 0 waits for as long as it takes)
+                                  answer (5000, or just under a shorter
+                                  :connection-timeout; 0 waits for as long as
+                                  it takes)
     :idle-timeout                 retire a resource idle this long (600000;
                                   0 or nil never), but never below
                                   :minimum-idle
@@ -807,7 +832,12 @@
   ([connector] (fixed-pool connector {}))
   ([connector opts]
     (check-options opts)
-    (let [opts (merge defaults opts)
+    (let [given opts
+          opts (merge defaults opts)
+          opts (if (contains? given :validation-timeout)
+                 opts
+                 (assoc opts :validation-timeout
+                        (default-validation-timeout (:connection-timeout opts))))
           opts (assoc opts :pool-name (or (:pool-name opts)
                                           (str "db-pool-" (swap! pool-counter inc))))]
       (check-config opts)

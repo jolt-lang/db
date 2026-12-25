@@ -444,6 +444,129 @@
     (check "and as a validation failure" 1 (:validation-failures (pool/metrics p)))
     (pool/close! p)))
 
+(defn- upkeep-checks [check]
+  (println "upkeep under odd timings")
+  (check "a short :connection-timeout alone is accepted" nil (rejects {:connection-timeout 1000}))
+  (check "and so is one of zero" nil (rejects {:connection-timeout 0}))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log :valid? (fn [_] (Thread/sleep 5) true))
+                           {:maximum-pool-size 1 :minimum-idle 1 :validation-timeout 0
+                            :keepalive-time 10 :housekeeping-period-ms 5})]
+    (Thread/sleep 150)
+    (check "a keepalive with no :validation-timeout keeps a live resource" [1 0]
+           [(count-of log :connect) (count-of log :destroy)])
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:maximum-pool-size 1 :idle-timeout 80 :keepalive-time 10
+                            :housekeeping-period-ms 5})]
+    (pool/release p (pool/acquire p 1000))
+    (check "keepalive checks do not put off :idle-timeout" true
+           (boolean (within 1500 #(pos? (count-of log :destroy)))))
+    (pool/close! p))
+
+  (let [log (atom [])
+        running (atom 0)
+        most (atom 0)
+        p (pool/fixed-pool (fake-connector log :valid? (fn [_]
+                                                         (swap! most max (swap! running inc))
+                                                         (Thread/sleep 150)
+                                                         (swap! running dec)
+                                                         true))
+                           {:maximum-pool-size 3 :keepalive-time 40 :housekeeping-period-ms 5})
+        rs (doall (repeatedly 3 #(pool/acquire p 1000)))]
+    (doseq [r rs] (pool/release p r))
+    (Thread/sleep 50)
+    (within 1000 #(pos? @running))
+    (Thread/sleep 20)
+    (check "resources in a keepalive check are still counted" 3 (:open (pool/stats p)))
+    (check "and shown as being checked" true (pos? (:validating (pool/stats p))))
+    (within 1000 #(<= 2 @most))
+    (check "keepalive checks run side by side" true (<= 2 @most))
+    (pool/close! p))
+
+  (let [p (pool/fixed-pool (fake-connector (atom []))
+                           {:maximum-pool-size 3 :minimum-idle 1 :housekeeping-period-ms 5})
+        _ (within 1000 #(= 1 (:idle (pool/stats p))))
+        r (pool/acquire p 1000)]
+    (check ":minimum-idle are kept ready beside the borrowed ones" {:idle 1 :in-use 1}
+           (do (within 1000 #(= 1 (:idle (pool/stats p))))
+               (select-keys (pool/stats p) [:idle :in-use])))
+    (pool/release p r)
+    (pool/close! p))
+
+  ;; two of four are past their lifetime; the other two are :minimum-idle
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log) {:maximum-pool-size 4 :idle-timeout 0 :max-lifetime 0})
+        rs (doall (repeatedly 4 #(pool/acquire p 1000)))
+        offers (:offers p)]
+    (doseq [r rs] (pool/release p r))
+    (doseq [e (#'pool/idle-entries p)]
+      (.remove offers e)
+      (.offer offers (cond-> (assoc e :returned 0) (<= (:id (:res e)) 2) (assoc :expires-at 0))))
+    (#'pool/evict-idle! (update p :opts assoc :minimum-idle 2 :idle-timeout 1))
+    (check "retiring the expired leaves :minimum-idle of the rest" [1 2] (ids-of log :destroy))
+    (pool/close! p))
+
+  (let [reports (atom [])
+        p (pool/fixed-pool (fake-connector (atom []))
+                           {:maximum-pool-size 1 :leak-detection-threshold 2000
+                            :allow-pool-suspension true :on-leak #(swap! reports conj %)})
+        r (pool/acquire p 1000)]
+    (pool/suspend! p)
+    (swap! (:state p) update :in-use (fn [v] (mapv #(update % :leak-due - 60000) v)))
+    (check "a leak due during a suspension does not keep the housekeeper spinning" true
+           (< 1000 (#'pool/wake-after p)))
+    (dotimes [_ 3] (#'pool/report-leaks! p))
+    (check "an overdue leak is reported once, not once per threshold missed" 1 (count @reports))
+    (pool/release p r)
+    (pool/close! p))
+
+  ;; an Error is no Exception, and must not cost the pool a slot either
+  (let [boom (fn [_] (throw (AssertionError. "boom")))]
+    (let [p (pool/fixed-pool (fake-connector (atom []) :reset boom) {:maximum-pool-size 1})]
+      (threw #(try (pool/release p (pool/acquire p 1000)) (catch Throwable _ nil)))
+      (check "an Error from reset frees the slot" {:id 2}
+             (try (pool/acquire p 50) (catch Throwable e (ex-message e))))
+      (pool/close! p))
+    (doseq [vt [0 50]]
+      (let [p (pool/fixed-pool (fake-connector (atom []) :valid? boom)
+                               {:maximum-pool-size 1 :validate-after-ms 0 :validation-timeout vt})]
+        (pool/release p (pool/acquire p 1000))
+        (check (str "an Error from valid? counts as dead, :validation-timeout " vt) {:id 2}
+               (try (pool/acquire p 300) (catch Throwable e (ex-message e))))
+        (pool/close! p))))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log) {:maximum-pool-size 1})
+        now (#'pool/now-ms)]
+    (pool/close! p)
+    (check "a borrower overtaken by close! opens nothing" [:closed 0]
+           [(threw #(#'pool/borrow p now (+ now 300) nil)) (count-of log :connect)]))
+
+  (let [p (pool/fixed-pool (fake-connector (atom [])) {:maximum-pool-size 1})
+        r (pool/acquire p 1000)
+        now (#'pool/now-ms)]
+    (pool/close! p)
+    (check "and does not sit out its timeout" [:closed true]
+           [(threw #(#'pool/borrow p now (+ now 1000) nil)) (< (- (#'pool/now-ms) now) 500)])
+    (pool/release p r))
+
+  (let [d (ds/pooled-datasource "sqlite::memory:"
+                                {:pool-fn nil :init nil :connection-init-sql nil
+                                 :connection-test-query nil :transaction-isolation nil})]
+    (check "a datasource option of nil is as good as absent" [{:one 1}]
+           (nj/execute! d ["select 1 as one"]))
+    (ds/close-datasource d))
+
+  (let [made (atom nil)
+        d (ds/pooled-datasource "sqlite::memory:"
+                                {:pool-fn (fn [c opts] (reset! made opts) (pool/fixed-pool c)) :shards 2})]
+    (check "a :pool-fn is handed options of its own" 2 (:shards @made))
+    (ds/close-datasource d)))
+
 (defn- leak-site
   "Borrow from p on the calling thread, for a leak report to point at."
   [p]
@@ -1009,6 +1132,7 @@
   (generic-checks check)
   (housekeeper-checks check)
   (validation-checks check)
+  (upkeep-checks check)
   (leak-checks check)
   (suspension-checks check)
   (metrics-checks check)

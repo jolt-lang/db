@@ -169,7 +169,7 @@ The pool's options:
 | `:maximum-pool-size` | 10 | most connections open at once, borrowed or idle |
 | `:minimum-idle` | 0 | idle connections the housekeeper keeps ready; 0 opens nothing until one is asked for |
 | `:connection-timeout` | 30000 | how long a borrower waits for a connection before an `SQLException` |
-| `:validation-timeout` | 5000 | the most a borrower waits for a liveness check to answer; 0 waits for as long as it takes |
+| `:validation-timeout` | 5000 | the most a borrower waits for a liveness check to answer; 0 waits for as long as it takes. Left out, it stays below a shorter `:connection-timeout` |
 | `:idle-timeout` | 600000 | retire a connection idle this long, never below `:minimum-idle` (0: never) |
 | `:max-lifetime` | 1800000 | retire a connection this old, spread by up to 2.5% (0: never) |
 | `:keepalive-time` | 0 | check a connection idle this long, so one the network dropped is replaced before it is needed (0: never) |
@@ -197,12 +197,13 @@ The options about the connections the pool hands out:
 the spec's `:read-only`, `:isolation-level` and `:schema` are applied there too.
 Options are checked: a value of the wrong shape throws `IllegalArgumentException`,
 and so does a name from before 0.7.0, with what it is called now (`:max-size` is
-`:maximum-pool-size`, `:acquire-timeout-ms` is `:connection-timeout`, and so on).
+`:maximum-pool-size`, `:acquire-timeout-ms` is `:connection-timeout`, and so on)
+or a name nobody knows. With a `:pool-fn`, unknown names are passed on to it.
 
 ### What the pool does
 
 With `:minimum-idle` above 0 the pool opens that many connections at once and
-keeps them open; with the default 0 nothing is opened until the first borrow,
+keeps that many idle beside the borrowed ones, up to `:maximum-pool-size`; with the default 0 nothing is opened until the first borrow,
 and the pool shrinks back to nothing when it sits idle. A housekeeper thread
 watches the pool every `:housekeeping-period-ms`, and sooner when a leak report
 falls due. On each pass it retires connections past `:max-lifetime`, retires

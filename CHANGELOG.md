@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
+### Changed (breaking)
+
+- Pool options are renamed to HikariCP's, as hikari-cp spells them: `:max-size`
+  → `:maximum-pool-size`, `:acquire-timeout-ms` → `:connection-timeout`,
+  `:max-idle-ms` → `:idle-timeout`, `:max-lifetime-ms` → `:max-lifetime`,
+  `:init-sql` → `:connection-init-sql`. The old names are refused with the new
+  one in the message rather than ignored, and so are unknown ones (a `:pool-fn`
+  is handed those) and a `:validate-after-ms` of nil. `:idle-timeout 0` and
+  `:max-lifetime 0` mean never, as in HikariCP. `stats` carries `:pool-name`,
+  `:minimum-idle`, `:validating`, `:waiting`, `:suspended` and `:closed`, and
+  `:max-size` is now `:maximum-pool-size`.
+- A liveness check by `:connection-test-query` or the driver's `:valid?` runs on
+  its own thread, and a borrower waits for it at most `:validation-timeout`.
+
+### Added
+
+- `:minimum-idle` and a housekeeper thread. With `:minimum-idle` above 0 the
+  pool opens that many connections at start and keeps that many idle beside the
+  borrowed ones, up to `:maximum-pool-size`; the housekeeper
+  retires connections past `:max-lifetime` and idle ones past `:idle-timeout`
+  down to `:minimum-idle` (long lifetimes are spread by up to 2.5%), re-checks
+  idle connections after `:keepalive-time`, tops the pool back up when
+  connections are lost, and reports leaks. `:housekeeping-period-ms` sets how
+  often it looks (default 30000). A default pool still opens nothing until the
+  first borrow, and the thread stops when the pool is empty.
+- `:leak-detection-threshold` and `:on-leak`: a connection still borrowed after
+  the threshold is reported, again every threshold until it comes back, with
+  the pool's name, the thread, the time held and the call chain that reached
+  `acquire`. The default sink prints to `*err*`.
+- `:pool-name`, `:validation-timeout`, `:keepalive-time`,
+  `:allow-pool-suspension`, `:metrics-tracker` (a `(fn [event info])` hook) and
+  `db.pool/metrics`, `suspend!`, `resume!`, `suspended?`, `closed?`,
+  `pool-name`.
+- Datasource options for the connections a pooled datasource hands out:
+  `:auto-commit`, `:read-only`, `:transaction-isolation` (keyword, int or JDBC
+  constant name) and `:connection-test-query`.
+- `db.datasource/closed?`, `running?`, `suspended?`, `suspend!`, `resume!`,
+  `metrics` and `pool-name`.
+- The test run exits without waiting out the agent pool's 60 s keep-alive.
+
 ## [0.6.1] - 2026-12-10
 
 ### Changed

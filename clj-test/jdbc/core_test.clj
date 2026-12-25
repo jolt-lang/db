@@ -338,6 +338,10 @@
   (registry-test/run check)
   (pool-test/run check)
 
-  (if (pos? @failures)
-    (throw (ex-info "test failures" {:n @failures}))
-    (println "all checks passed")))
+  ;; The suite leaves futures behind, and a returning -main waits the full 60 s
+  ;; agent keep-alive for their pool. Everything has been dereferenced by here.
+  (try
+    (if (pos? @failures)
+      (throw (ex-info "test failures" {:n @failures}))
+      (println "all checks passed"))
+    (finally (shutdown-agents))))

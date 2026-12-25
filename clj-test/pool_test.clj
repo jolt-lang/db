@@ -765,6 +765,77 @@
              {:cache_size -99} (nj/execute-one! d ["pragma cache_size"]))
       (ds/close-datasource d)))
 
+  (let [seen (atom nil)
+        d (ds/pooled-datasource "sqlite::memory:"
+                                {:connection-init-sql ["pragma cache_size = -4321"]
+                                 :init (fn [c] (reset! seen (nj/execute-one! c ["pragma cache_size"])))})]
+    (nj/execute! d ["select 1"])
+    (check ":init runs after :connection-init-sql" {:cache_size -4321} @seen)
+    (ds/close-datasource d))
+
+  ;; :auto-commit false hands out connections that are already in a transaction
+  (let [spec {:dbtype "sqlite" :dbname (tmp-db "autocommit")}
+        d (ds/pooled-datasource spec {:pool-name "deferred" :maximum-pool-size 2 :auto-commit false})]
+    (nj/execute! spec ["create table a (x integer)"])
+    (let [c (ds/acquire d)
+          sc (jdbc.proto/connection c)]
+      (check ":auto-commit false hands out a connection with autocommit off" false (.getAutoCommit sc))
+      (nj/execute! c ["insert into a values (1)"])
+      (check "a write not yet committed is unseen by the next borrower" []
+             (nj/execute! d ["select x from a"]))
+      (.commit sc)
+      (check "and is seen once committed" [{:x 1}] (nj/execute! d ["select x from a"]))
+      (nj/execute! c ["insert into a values (2)"])
+      (.close c)
+      (check "a borrower that closes without committing is rolled back" [{:x 1}]
+             (nj/execute! d ["select x from a"])))
+    (with-open [c (ds/acquire d)]
+      (nj/with-transaction [tx c]
+        (nj/execute! tx ["insert into a values (3)"])))
+    (check "with-transaction on such a connection commits" [{:x 1} {:x 3}]
+           (nj/execute! d ["select x from a"]))
+    (check "and the pool is ready for the next borrower" 0 (:in-use (ds/stats d)))
+    (ds/close-datasource d))
+
+  (let [d (ds/pooled-datasource {:dbtype "sqlite" :dbname (tmp-db "ro")}
+                                {:pool-name "ro" :maximum-pool-size 1 :read-only true})]
+    (with-open [c (ds/acquire d)]
+      (check ":read-only true hands out a connection that reads as read-only" true
+             (.isReadOnly (jdbc.proto/connection c))))
+    (check "put back unchanged, it is kept" [1 1]
+           [(:open (ds/stats d)) (:created (ds/metrics d))])
+    (with-open [c (ds/acquire d)]
+      (.setReadOnly (jdbc.proto/connection c) false))
+    (nj/execute! d ["select 1"])
+    (check "one whose read-only was changed is replaced, read-only again" [2 true]
+           [(:created (ds/metrics d))
+            (with-open [c (ds/acquire d)] (.isReadOnly (jdbc.proto/connection c)))])
+    (ds/close-datasource d))
+
+  (let [d (ds/pooled-datasource {:vendor "sqlite" :name (tmp-db "ro-wins") :read-only false} {:read-only true})]
+    (with-open [c (ds/acquire d)]
+      (check "the pool's :read-only wins over the spec's" true
+             (.isReadOnly (jdbc.proto/connection c))))
+    (ds/close-datasource d))
+
+  (doseq [[label isolation] [["keyword" {:transaction-isolation :read-uncommitted}]
+                             ["string" {:transaction-isolation "TRANSACTION_READ_UNCOMMITTED"}]
+                             ["int" {:transaction-isolation 1}]]]
+    (let [d (ds/pooled-datasource {:dbtype "sqlite" :dbname (tmp-db "iso")}
+                                  (merge {:pool-name "iso" :maximum-pool-size 2} isolation))]
+      (check (str ":transaction-isolation as a " label " is the level a connection starts at") 1
+             (with-open [c (ds/acquire d)]
+               (.getTransactionIsolation (jdbc.proto/connection c))))
+      (with-open [c (ds/acquire d)]
+        (.setTransactionIsolation (jdbc.proto/connection c) 8))
+      (let [level (with-open [c (ds/acquire d)]
+                    (.getTransactionIsolation (jdbc.proto/connection c)))]
+        (check (str "a connection left at another level is replaced, and its replacement starts at the level ("
+                    label ")")
+               [2 1]
+               [(:created (ds/metrics d)) level]))
+      (ds/close-datasource d)))
+
   (let [made (atom nil)
         d (ds/pooled-datasource {:dbtype "sqlite" :dbname ":memory:"}
                                 {:pool-fn (fn [connector opts]
@@ -772,7 +843,8 @@
                                             (pool/fixed-pool connector opts))})]
     (check ":pool-fn builds the pool" [{:one 1}] (nj/execute! d ["select 1 as one"]))
     (check ":pool-fn is handed the pool options" true (map? @made))
-    (check "and not the datasource's own" true (not-any? @made [:init :pool-fn]))
+    (check "and not the datasource's own" true
+           (not-any? @made [:init :pool-fn :connection-test-query :auto-commit :read-only :transaction-isolation]))
     (ds/close-datasource d))
 
   (let [d (ds/pooled-datasource "sqlite::memory:" {:allow-pool-suspension true})]
@@ -792,7 +864,12 @@
            ["renamed" {:init-sql ["select 1"]} ":connection-init-sql"]
            ["unknown" {:nonsense 1} "unknown datasource option :nonsense"]
            ["malformed" {:connection-test-query [:select 1]} ":connection-test-query"]
-           ["malformed" {:transaction-isolation :eventual} ":transaction-isolation"]]]
+           ["malformed" {:transaction-isolation :eventual} ":transaction-isolation"]
+           ["malformed" {:auto-commit "yes"} ":auto-commit"]
+           ["malformed" {:read-only "yes"} ":read-only"]
+           ["malformed" {:init 42} ":init"]
+           ["malformed" {:pool-fn 42} ":pool-fn"]
+           ["malformed" {:connection-init-sql [1]} ":connection-init-sql"]]]
     (check (str "a " label " datasource option is refused") true
            (boolean (some-> (try (ds/pooled-datasource "sqlite::memory:" opts) nil
                                  (catch IllegalArgumentException e (ex-message e)))
@@ -905,6 +982,26 @@
     (check "a killed backend is replaced on the strength of a test query" true
            (let [p2 (pid)] (and (some? p2) (not= p1 p2))))
     (check "and the failure is counted" 1 (:validation-failures (ds/metrics d)))
+    (ds/close-datasource d))
+
+  (let [d (ds/pooled-datasource pg-uri {:pool-name "pg-iso" :maximum-pool-size 1
+                                        :transaction-isolation :serializable})]
+    (check "postgres starts connections at the configured :transaction-isolation" "serializable"
+           (:transaction_isolation (nj/execute-one! d ["show transaction_isolation"])))
+    (ds/close-datasource d))
+
+  (let [d (ds/pooled-datasource pg-uri {:pool-name "pg-deferred" :maximum-pool-size 2 :auto-commit false})]
+    (with-open [c (nj/get-connection pg-uri)]
+      (nj/execute! c ["drop table if exists pool_ac"])
+      (nj/execute! c ["create table pool_ac (x integer)"]))
+    (with-open [c (ds/acquire d)]
+      (nj/execute! c ["insert into pool_ac values (1)"])
+      (check "postgres an uncommitted write is unseen by the next borrower" []
+             (nj/execute! d ["select x from pool_ac"]))
+      (.commit (jdbc.proto/connection c)))
+    (check "and is seen once committed" [{:x 1}] (nj/execute! d ["select x from pool_ac"]))
+    (with-open [c (nj/get-connection pg-uri)]
+      (nj/execute! c ["drop table pool_ac"]))
     (ds/close-datasource d)))
 
 (defn run [check]

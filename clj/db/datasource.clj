@@ -169,7 +169,10 @@
     (contains? (set (vals isolation-levels)) v) v
     (contains? isolation-levels v)             (isolation-levels v)
     (string? v)  (isolation-levels
-                  (keyword (str/lower-case (str/replace-first v #"TRANSACTION_" ""))))
+                  (keyword (-> v
+                               (str/replace-first "TRANSACTION_" "")
+                               str/lower-case
+                               (str/replace "_" "-"))))
     :else nil))
 
 (defn- sql-list? [v]

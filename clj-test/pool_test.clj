@@ -429,6 +429,78 @@
     (check "and as a validation failure" 1 (:validation-failures (pool/metrics p)))
     (pool/close! p)))
 
+(defn- leak-site
+  "Borrow from p on the calling thread, for a leak report to point at."
+  [p]
+  (pool/acquire p 1000))
+
+(defn- leak-checks [check]
+  (println "leak detection")
+  ;; The threshold is two seconds at least, so four pools run side by side
+  ;; while one of them sits out two thresholds.
+  (let [reports (atom [])
+        on-leak (fn [r] (swap! reports conj r))
+        sink (java.io.StringWriter.)
+        stderr (deref #'*err*)
+        leaky (pool/fixed-pool (fake-connector (atom []))
+                               {:pool-name "leaky" :maximum-pool-size 1
+                                :leak-detection-threshold 2000 :on-leak on-leak})
+        prompt (pool/fixed-pool (fake-connector (atom []))
+                                {:pool-name "prompt" :maximum-pool-size 1
+                                 :leak-detection-threshold 2000 :on-leak on-leak})
+        ;; no :on-leak: the default sink is *err*
+        unsung (pool/fixed-pool (fake-connector (atom []))
+                                {:pool-name "unsung" :maximum-pool-size 1
+                                 :leak-detection-threshold 2000})
+        touchy (pool/fixed-pool (fake-connector (atom []))
+                                {:pool-name "touchy" :maximum-pool-size 1
+                                 :leak-detection-threshold 2000
+                                 :on-leak (fn [_] (throw (ex-info "the log is down" {})))})
+        held (deref (future (do (.setName (Thread/currentThread) "leaky") (leak-site leaky)))
+                    2000 :hung)]
+    ;; read at once: a housekeeper started before the resource is recorded
+    ;; could look at an empty pool and let go of it
+    (check "a resource out on loan has a housekeeper" true (:housekeeping (pool/metrics leaky)))
+    (try
+      (alter-var-root #'*err* (constantly sink))
+      (let [unsung-r (pool/acquire unsung 1000)
+            touchy-r (pool/acquire touchy 1000)
+            _ (dotimes [_ 20]
+                (pool/release prompt (pool/acquire prompt 1000))
+                (Thread/sleep 5))
+            _ (within 6000 #(when (<= 2 (count (filter #(= :leak (:event %)) @reports))) true))
+            leaks (vec (filter #(= :leak (:event %)) @reports))
+            report-1 (nth leaks 0 nil)
+            report-2 (nth leaks 1 nil)
+            _ (pool/release leaky held)
+            _ (within 1000 #(when (some #(= :leak-returned (:event %)) @reports) true))
+            returned (first (filter #(= :leak-returned (:event %)) @reports))
+            _ (pool/release unsung unsung-r)
+            _ (pool/release touchy touchy-r)
+            out (str sink)]
+        (check "a resource held past the threshold is reported" 2 (count leaks))
+        (check "with its pool's name" "leaky" (:pool-name report-1))
+        (check "and how long it has been held" true (<= 2000 (:held-ms report-1) 2600))
+        (check "by the thread that borrowed it" "leaky" (get-in report-1 [:thread :name]))
+        (check "from the call that borrowed it" true
+               (boolean (some #(= 'pool-test/leak-site (:fn %)) (:frames report-1))))
+        (check "and again a threshold later" true (<= 4000 (:held-ms report-2) 4700))
+        (check "each report numbered" [1 2] (mapv :report leaks))
+        (check "and once more when it comes back" [:leak-returned 2] ((juxt :event :report) returned))
+        (check "the reports are counted" 2 (:leaks (pool/metrics leaky)))
+        (check "and the resource is none the worse" 1 (:id (pool/acquire leaky 1000)))
+        (check "a resource returned before the threshold is not reported" []
+               (vec (filter #(= "prompt" (:pool-name %)) @reports)))
+        (check "with no :on-leak the report goes to *err*" true
+               (and (str/includes? out "unsung") (str/includes? out "held for")))
+        (check "an :on-leak that throws costs the pool nothing" [true true 0]
+               [(= 1 (:id (pool/acquire touchy 1000)))
+                (pos? (:leaks (pool/metrics touchy)))
+                (:housekeeper-errors (pool/metrics touchy))]))
+      (finally (alter-var-root #'*err* (constantly stderr))))
+    (doseq [p [leaky prompt unsung touchy]]
+      (pool/close! p))))
+
 (defn- tmp-db [nm]
   (let [f (str (System/getProperty "java.io.tmpdir") "/jolt-db-pool-" nm ".db")]
     (.delete (java.io.File. f))
@@ -696,6 +768,7 @@
   (generic-checks check)
   (housekeeper-checks check)
   (validation-checks check)
+  (leak-checks check)
   (sqlite-checks check)
   (driver-hook-checks check)
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]

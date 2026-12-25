@@ -164,7 +164,7 @@
 (def ^:private pool-counter (atom 0))
 
 ;; defined below, in the sections they belong to
-(declare ensure-housekeeper! given-up!)
+(declare ensure-housekeeper! given-up! wake-housekeeper!)
 
 (defn- entry-for
   "A fresh entry for r. :expires-at is when :max-lifetime retires it; like
@@ -265,33 +265,36 @@
     {:name (.getName th) :id (.getId th)}))
 
 (defn- hand-out
-  "Record entry as in use and answer its resource. With leak detection on, the
-  borrower's thread and the call chain that reached acquire are kept for the
-  report."
-  [p entry]
+  "Record entry as in use and answer its resource. With leak detection on,
+  the borrower's thread and the call chain that reached acquire (read there:
+  from down here it stops at the protocol method) are kept for the report."
+  [p entry frames]
   (let [{:keys [leak-detection-threshold]} (:opts p)
         t (now-ms)
         entry (cond-> (assoc entry :acquired-at t)
                 (pos? leak-detection-threshold)
-                (assoc :thread (thread-info)
-                       ;; the chain of callers, innermost first
-                       :frames (debug/frames (ex-info "acquired" {}))
+                (assoc :thread (thread-info) :frames frames
                        :leak-due (+ t leak-detection-threshold)))]
     (swap! (:state p) update :in-use conj entry)
+    ;; after the entry is in, never before: a housekeeper started earlier can
+    ;; run a whole pass, find the pool empty, and let go of it first
+    (ensure-housekeeper! p)
+    (when (:leak-due entry)
+      ;; a report is due a threshold from now: the housekeeper may be asleep
+      (wake-housekeeper! p))
     (track p :acquired {:resource (:res entry)})
     (:res entry)))
 
 (defn- open!
   "Open a resource for a slot the caller holds and hand it out. A connect that
   fails gives the slot back before it throws."
-  [p]
+  [p frames]
   (let [r (try (connect (:connector p))
                (catch Throwable e
                  (.offer ^LinkedBlockingQueue (:offers p) slot)
                  (throw e)))]
     (track p :created {:resource r})
-    (ensure-housekeeper! p)
-    (hand-out p (entry-for (:opts p) r (now-ms)))))
+    (hand-out p (entry-for (:opts p) r (now-ms)) frames)))
 
 (defn- start-check
   "Ask the connector whether entry's resource is usable, on a thread of its
@@ -401,7 +404,7 @@
     (assert-open p)))
 
 (defn- borrow
-  [p started deadline]
+  [p started deadline frames]
   (loop []
     (let [{:keys [opts]} p
           {:keys [minimum-idle validate-after-ms]} opts
@@ -419,7 +422,7 @@
                              :timeout)))
 
         (= item slot)
-        (open! p)
+        (open! p frames)
 
         ;; past its lifetime, or past :idle-timeout while :minimum-idle others
         ;; are still idle
@@ -427,19 +430,19 @@
             (and (idle-too-long? opts item t)
                  (>= (count (idle-entries p)) minimum-idle)))
         (do (discard! p item (if (life-over? item t) :lifetime :idle))
-            (open! p))
+            (open! p frames))
 
         ;; back so recently that it is trusted without a check
         (< (- t (:returned item)) validate-after-ms)
-        (hand-out p item)
+        (hand-out p item frames)
 
         :else
         (let [outcome (check-idle p item)]
           (case outcome
-            :ok (hand-out p item)
+            :ok (hand-out p item frames)
             :dead (do (track p :validation-failed {:resource (:res item)})
                       (discard! p item :dead)
-                      (open! p))
+                      (open! p frames))
             :timeout (recur)))))))
 
 ;; --- leaks ------------------------------------------------------------------
@@ -482,17 +485,16 @@
     (when (pos? leak-detection-threshold)
       (doseq [entry (:in-use @(:state p))
               :when (and (:leak-due entry) (>= t (:leak-due entry)))]
-        (report-leak p (leak-report p entry t :leak))
         ;; due again a threshold after this report was due, so the reports keep
         ;; the threshold's cadence however late the housekeeper came
-        (swap! (:state p)
-               (fn [s]
-                 (update s :in-use (fn [v] (mapv (fn [e] (if (identical? e entry)
-                                                           (-> e
-                                                               (update :leak-reports (fnil inc 0))
-                                                               (assoc :leak-due (+ (:leak-due e) leak-detection-threshold)))
-                                                           e))
-                                                 v)))))))))
+        (let [reported (-> entry
+                           (update :leak-reports (fnil inc 0))
+                           (assoc :leak-due (+ (:leak-due entry) leak-detection-threshold)))]
+          ;; recorded first, so the report carries its own number
+          (swap! (:state p)
+                 (fn [s]
+                   (update s :in-use (fn [v] (mapv (fn [e] (if (identical? e entry) reported e)) v)))))
+          (report-leak p (leak-report p reported t :leak)))))))
 
 ;; --- the housekeeper --------------------------------------------------------
 
@@ -609,20 +611,28 @@
   (swap! (:housekeeper p) (fn [h] (if (identical? (:thread h) me) nil h))))
 
 (defn- housekeeper-body
-  "The housekeeper's loop: a pass, then sleep until there is something to do
-  or the pool says stop. It lets go of the pool once nothing is left to look
-  after, and the next resource opened starts a new one."
-  [p stop]
+  "The housekeeper's loop: a pass, then sleep until something falls due, a
+  poke says the dues have changed, or the pool says stop. It lets go of the
+  pool once nothing is left to look after, and the next resource opened
+  starts a new one."
+  [p]
   (let [me (Thread/currentThread)]
     (try
       (loop []
         (housekeeper-pass p)
-        (when-not (or (:closed @(:state p)) (= :stop (deref stop (wake-after p) :tick)))
-          (if (locking (:guard p)
-                (when (nothing-to-do? p)
-                  (deregister-housekeeper p me)
-                  true))
-            nil
+        ;; A fresh promise every round: one a poke has already delivered would
+        ;; wake the next sleep at once. It goes in under the pool's lock and
+        ;; before wake-after reads the state, so a poke sent after a change of
+        ;; state either wakes this sleep or is seen by the next wake-after.
+        (let [wake (promise)
+              done (locking (:guard p)
+                     (cond
+                       ;; stopped while the pass ran
+                       (not (identical? (:thread @(:housekeeper p)) me)) :stop
+                       (:closed @(:state p)) :stop
+                       (nothing-to-do? p) (do (deregister-housekeeper p me) :done)
+                       :else (do (swap! (:housekeeper p) assoc :wake wake) nil)))]
+          (when-not (or done (= :stop (deref wake (wake-after p) :tick)))
             (recur))))
       (finally (locking (:guard p) (deregister-housekeeper p me))))))
 
@@ -640,13 +650,20 @@
     (when (and (nil? @(:housekeeper p))
                (not (:closed @(:state p)))
                (background-work? (:opts p)))
-      (let [stop (promise)
-            th (Thread. (fn [] (housekeeper-body p stop)))]
+      (let [th (Thread. (fn [] (housekeeper-body p)))]
         (.setDaemon th true)
         (.setName th (str (:pool-name (:opts p)) "-housekeeper"))
         ;; registered before it starts, so it always finds itself or a stop
-        (reset! (:housekeeper p) {:thread th :stop stop})
+        (reset! (:housekeeper p) {:thread th})
         (.start th))))
+  nil)
+
+(defn- wake-housekeeper!
+  "Tell the housekeeper that something fell due, so that it sleeps no longer
+  than until then."
+  [p]
+  (when-let [wake (:wake @(:housekeeper p))]
+    (deliver wake :poke))
   nil)
 
 (defn- stop-housekeeper! [p]
@@ -654,7 +671,7 @@
                  (let [h @(:housekeeper p)]
                    (reset! (:housekeeper p) nil)
                    h))]
-    (deliver (:stop h) :stop))
+    (when-let [wake (:wake h)] (deliver wake :stop)))
   nil)
 
 (defrecord FixedPool [connector opts state ^LinkedBlockingQueue offers waiters ^Object guard housekeeper]
@@ -664,7 +681,11 @@
     (let [started (now-ms)
           deadline (+ started (max 0 (long (or timeout-ms (:connection-timeout opts)))))]
       (wait-for-resume p deadline)
-      (borrow p started deadline)))
+      ;; the borrowers' call chain is read here, in the method itself: from
+      ;; further down it stops at this method
+      (borrow p started deadline
+              (when (pos? (:leak-detection-threshold opts))
+                (debug/frames (ex-info "acquired" {}))))))
   (release [_ r]
     (when-let [entry (take-in-use state r)]
       (let [t (now-ms)

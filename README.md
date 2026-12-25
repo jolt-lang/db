@@ -146,39 +146,129 @@ Closing a borrowed connection gives it back. Everything that takes a datasource
 takes a pooled one: next.jdbc operations, `with-transaction`, and
 `(jdbc/connection ds)`.
 
+The pool is modelled on [HikariCP](https://github.com/brettwooldridge/HikariCP)
+and takes the options [hikari-cp](https://github.com/tomekw/hikari-cp)
+documents, under the same names.
+
 ```clojure
 (require '[db.datasource :as ds] '[next.jdbc :as jdbc])
 (def db (ds/pooled-datasource "sqlite:app.db"
-          {:max-size 4
-           :init-sql ["PRAGMA journal_mode = WAL" "PRAGMA busy_timeout = 5000"]}))
+          {:maximum-pool-size 4
+           :connection-init-sql ["PRAGMA journal_mode = WAL" "PRAGMA busy_timeout = 5000"]}))
 (jdbc/execute! db ["select * from users where id = ?" 1])   ; borrows and returns
-(ds/stats db)                                               ; {:max-size 4 :open 1 :idle 1 :in-use 0}
+(ds/stats db)   ; {:pool-name "db-pool-1" :maximum-pool-size 4 :minimum-idle 0
+                ;  :open 1 :idle 1 :in-use 0 :validating 0 :waiting 0
+                ;  :suspended false :closed false}
 (ds/close-datasource db)
 ```
 
-`:init-sql` (SQL strings) and `:init` (`(fn [conn])`, given a connection that
-jdbc.core and next.jdbc both accept) run once on each new physical connection.
-That is where PRAGMAs and postgres `SET`s go. The spec's `:read-only`,
-`:isolation-level` and `:schema` are applied there too.
+The pool's options:
 
 | option | default | |
 |---|---|---|
-| `:max-size` | 10 | most connections open at once |
-| `:acquire-timeout-ms` | 30000 | how long a borrower waits before an `SQLException` |
-| `:validate-after-ms` | 1000 | an idle connection older than this is checked before reuse |
-| `:max-idle-ms` | 600000 | close a connection idle this long (nil: never) |
-| `:max-lifetime-ms` | 1800000 | close a connection this old (nil: never) |
-| `:init`, `:init-sql` | | per-connection setup |
+| `:maximum-pool-size` | 10 | most connections open at once, borrowed or idle |
+| `:minimum-idle` | 0 | idle connections the housekeeper keeps ready; 0 opens nothing until one is asked for |
+| `:connection-timeout` | 30000 | how long a borrower waits for a connection before an `SQLException` |
+| `:validation-timeout` | 5000 | the most a borrower waits for a liveness check to answer; 0 waits for as long as it takes. Left out, it stays below a shorter `:connection-timeout` |
+| `:idle-timeout` | 600000 | retire a connection idle this long, never below `:minimum-idle` (0: never) |
+| `:max-lifetime` | 1800000 | retire a connection this old, spread by up to 2.5% (0: never) |
+| `:keepalive-time` | 0 | check a connection idle this long, so one the network dropped is replaced before it is needed (0: never) |
+| `:leak-detection-threshold` | 0 | report a connection still borrowed this long, and every this long again until it comes back (0: never; otherwise at least 2000) |
+| `:validate-after-ms` | 1000 | an idle connection older than this is checked before reuse (0: every time) |
+| `:housekeeping-period-ms` | 30000 | how often the housekeeper looks at the pool |
+| `:pool-name` | generated | its name in stats and leak reports |
+| `:allow-pool-suspension` | false | whether `suspend!` is allowed |
+| `:on-leak` | prints to `*err*` | `(fn [report])`, called for each leak report |
+| `:metrics-tracker` | | `(fn [event info])`, called as connections are created, lent, retired and lost |
+
+The options about the connections the pool hands out:
+
+| option | default | |
+|---|---|---|
+| `:connection-init-sql` | | SQL string, or vector of them, run once on each new connection, before `:init` |
+| `:init` | | `(fn [conn])`, run once on each new connection with a connection jdbc.core and next.jdbc both accept |
+| `:connection-test-query` | | SQL that proves a connection is alive, asked instead of the driver's own check |
+| `:auto-commit` | true | false hands out connections already in a transaction |
+| `:read-only` | | whether connections start read-only (wins over the spec's) |
+| `:transaction-isolation` | | the level connections start at: `:serializable`, `8`, `"TRANSACTION_SERIALIZABLE"` |
 | `:pool-fn` | `db.pool/fixed-pool` | `(fn [connector opts] pool)` for another pool implementation |
 
+`:connection-init-sql` and `:init` are where PRAGMAs and postgres `SET`s go;
+the spec's `:read-only`, `:isolation-level` and `:schema` are applied there too.
+Options are checked: a value of the wrong shape throws `IllegalArgumentException`,
+and so does a name from before 0.7.0, with what it is called now (`:max-size` is
+`:maximum-pool-size`, `:acquire-timeout-ms` is `:connection-timeout`, and so on)
+or a name nobody knows. With a `:pool-fn`, unknown names are passed on to it.
+
+### What the pool does
+
+With `:minimum-idle` above 0 the pool opens that many connections at once and
+keeps that many idle beside the borrowed ones, up to `:maximum-pool-size`; with the default 0 nothing is opened until the first borrow,
+and the pool shrinks back to nothing when it sits idle. A housekeeper thread
+watches the pool every `:housekeeping-period-ms`, and sooner when a leak report
+falls due. On each pass it retires connections past `:max-lifetime`, retires
+idle connections down to `:minimum-idle` after `:idle-timeout`, checks for
+`:keepalive-time` the idle connections that have sat at least that long, tops
+the pool back up to `:minimum-idle` after connections are lost, and reports
+leaks. The thread is a daemon: a pool nobody closed does not hold the process
+open, and it lets go of the pool once the pool is empty.
+
+`(ds/metrics db)` is `stats` plus `:housekeeping` and the counters:
+
+```clojure
+(ds/metrics db) ; stats, plus
+                ; :housekeeping true, :created 1 :retired 0 :acquired 1 :released 1
+                ; :timeouts 0 :validation-failures 0 :validation-timeouts 0 :leaks 0
+                ; :housekeeper-errors 0 :connect-failed 0
+```
+
+The connection returned most recently is the one lent again, so under light
+traffic the same connection stays in use and the others stand idle long enough
+to be retired.
+
+A connection is checked before it is handed out only when it has sat idle for
+`:validate-after-ms`; the check is the driver's (postgres asks the server
+`SELECT 1`) or `:connection-test-query`. `:validation-timeout` bounds how long a
+borrower waits for the check: one that outlives it is given up on and the
+borrower gets another connection. The connection being checked is not closed
+under the check — a native handle may still be inside the driver — it keeps its
+place until the check returns and is destroyed then. `:validation-timeout 0`
+waits for the check however long it takes.
+
 When a connection comes back in a transaction (autocommit off, or a raw
-`BEGIN`), it is rolled back. When its read-only, isolation or schema setting
-was changed and not restored, it is closed instead of reused, so the next
-borrower gets the session the setup made. A SQLite `:memory:` database is
-capped at one connection, since each connection to it is a separate database;
-a nested borrow from it waits for the outer one. A borrower that times out
-gets an `SQLException` with SQLState `08001`, and one borrowing from a closed
-datasource gets `08003`.
+`BEGIN`), it is rolled back. When its read-only, isolation or schema setting was
+changed and not restored, it is closed instead of reused, so the next borrower
+gets the session the setup made. `:auto-commit false` hands out a connection
+already in a transaction, so a borrower that closes without committing is rolled
+back; `jdbc/atomic` and `next.jdbc/with-transaction` commit as usual. A SQLite
+`:memory:` database is capped at one connection, since each connection to it is
+a separate database; a nested borrow from it waits for the outer one. A driver's
+cap bounds `:minimum-idle` too. A borrower that times out gets an `SQLException`
+with SQLState `08001`, and one borrowing from a closed datasource gets `08003`.
+
+### Leaks, suspension, lifecycle
+
+A connection still borrowed `:leak-detection-threshold` after it was lent is
+reported to `:on-leak` — by default a line on `*err*` — with the pool's name,
+the thread that borrowed it, how long it has been out, and the call chain that
+reached `acquire`. It is reported again every threshold until it comes back,
+and once more when it does:
+
+```clojure
+{:event :leak :pool-name "db-pool-1" :held-ms 2003
+ :thread {:name "worker-1" :id 12}
+ :frames [{:fn my.app/handle :file "my/app.clj" :line 42} ...]
+ :report 1}
+```
+
+`(ds/suspend! db)` stops the pool lending until `(ds/resume! db)`, which wakes
+the borrowers that waited; `close-datasource` wakes them with `08003` instead.
+A pool only suspends with `:allow-pool-suspension true`; the housekeeper rests
+while it is suspended. Borrowers already waiting for a connection when the pool
+is suspended still take what comes back.
+
+`ds/closed?`, `ds/running?`, `ds/suspended?`, `ds/pool-name` and `ds/metrics`
+answer the rest.
 
 `jdbc.core/fetch`, `execute!`, `insert!` and the other one-shot operations,
 given a datasource, borrow a connection for the call and give it back.
@@ -194,10 +284,13 @@ so borrow one with `with-open` for those:
 
 `db.pool` defines two protocols. `Connector` makes and recycles one kind of
 resource (`connect`, `valid?`, `reset`, `destroy`); `Pool` lends them
-(`acquire`, `release`, `close!`, `stats`). `db.pool/fixed-pool` is a `Pool`
-over any `Connector`, so a library with its own database or resource can pool
-it without the JDBC layer, and one with its own pooling strategy implements
-`Pool` and passes it as `:pool-fn`.
+(`acquire`, `release`, `close!`, `stats`, `metrics`, `pool-name`, `closed?`,
+`suspended?`, `suspend!`, `resume!`). `db.pool/fixed-pool` is a `Pool` over any
+`Connector`, with the options above, so a library with its own database or
+resource can pool it without the JDBC layer, and one with its own pooling
+strategy implements `Pool` and passes it as `:pool-fn`. A `Pool` that leaves out
+the methods added in 0.7.0 still works: they answer defaults, or refuse
+(`suspend!`).
 
 A driver registered with `register-driver!` is pooled through three optional
 keys (see the table below): `:valid?` to detect a dead handle, `:in-transaction?`
@@ -310,3 +403,21 @@ that, this library fails at load or at the first connection.
 jolt -M:test                                   # sqlite
 JOLT_TEST_PG_URI=postgres://... jolt -M:test   # also runs the postgres suite
 ```
+
+## Releasing
+
+`CHANGELOG.md` lists changes under `## [Unreleased]` as they merge. To cut a
+release:
+
+1. In a PR, move those entries under a new `## [X.Y.Z] - YYYY-MM-DD` heading,
+   leave `## [Unreleased]` empty above it, and merge.
+2. Tag the merge commit on main and push the tag:
+   `git tag -a vX.Y.Z -m vX.Y.Z <sha> && git push origin vX.Y.Z`.
+
+The tag runs `.github/workflows/release.yml`: the checks run against the
+tagged commit, the tag is checked to be on main, and a GitHub release is
+published with that version's changelog section as its notes. The
+[cascade](https://github.com/jolt-lang/ci-builds) also tags this repo when it
+moves a jolt-lang pin; a tag with no changelog section gets GitHub's generated
+notes instead. A tag that fails makes no release. Fix forward and tag the next
+version.

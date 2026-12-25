@@ -7,10 +7,11 @@
             [next.jdbc :as nj]
             [next.jdbc.sql :as sql]
             [next.jdbc.sql.builder :as b]
-            [jdbc.proto]
             [db.jdbc-shim :as shim]
             [db.pg]
-            [db.datasource :as ds])
+            [db.datasource :as ds]
+            [jdbc.proto :as proto]
+            [next.jdbc.transaction :as tx])
   (:import [java.sql Connection]
            [javax.sql DataSource]))
 
@@ -191,8 +192,73 @@
            [true [:open :close]]
            (go #(with-open [k (nj/get-connection src)] (identical? k c))))))
 
+(defn- foreign-failure-checks
+  "What next.jdbc 1.3.955 does when the connection itself fails, and with
+  nested transactions and connection options."
+  [check]
+  (let [log (atom [])
+        fails (atom #{})
+        step (fn [k & [entry]]
+               (swap! log conj (or entry k))
+               (when (@fails k) (throw (ex-info (str (name k) " failed") {}))))
+        c (proxy [Connection] []
+            (getAutoCommit [] true)
+            (getTransactionIsolation [] 2)
+            (isReadOnly [] false)
+            (setAutoCommit [b] (step (if b :auto-on :auto-off)))
+            (setTransactionIsolation [i] (step :iso [:iso i]))
+            (setReadOnly [b] (step :ro [:ro b]))
+            (commit [] (step :commit))
+            (rollback [] (step :rollback))
+            (close [] (step :close)))
+        src (reify DataSource (getConnection [_] c))
+        go (fn [failing f]
+             (reset! log [])
+             (reset! fails failing)
+             [(try (f) (catch Exception e [:err (ex-message e)])) @log])
+        boom (fn [_] (throw (ex-info "boom" {})))]
+    ;; turning autocommit back on would commit what could not be rolled back
+    (check "a failed rollback does not turn autocommit back on"
+           [[:err "Rollback failed handling \"boom\""] [:auto-off :rollback]]
+           (go #{:rollback} #(nj/transact c boom)))
+    (check "nor does one asked for by :rollback-only" false
+           (boolean (some #{:auto-on} (second (go #{:rollback} #(nj/transact c (fn [_] :x) {:rollback-only true}))))))
+    (check "a failure to restore the connection does not hide the error"
+           [[:err "boom"] [[:iso 8] :auto-off :rollback :auto-on [:iso 2]]]
+           (go #{:auto-on} #(nj/transact c boom {:isolation :serializable})))
+    (check "nor the result" [:x [:auto-off :commit :auto-on]]
+           (go #{:auto-on} #(nj/transact c (fn [_] :x))))
+    (check "a nested transaction is ignored under :ignore" [:x [:auto-off :commit :auto-on]]
+           (go #{} #(binding [tx/*nested-tx* :ignore]
+                      (nj/transact c (fn [t] (nj/transact t (fn [_] :x)))))))
+    (check "and refused under :prohibit" [[:err "Nested transactions are prohibited"] [:auto-off :rollback :auto-on]]
+           (go #{} #(binding [tx/*nested-tx* :prohibit]
+                      (nj/transact c (fn [t] (nj/transact t (fn [_] :x)))))))
+    (check "get-connection sets :auto-commit and :read-only on a foreign connection"
+           [true [:auto-off [:ro false]]]
+           (go #{} #(identical? c (nj/get-connection src {:auto-commit false :read-only false}))))
+    (check "a connection whose options fail to apply is closed" [[:err "ro failed"] [[:ro true] :close]]
+           (go #{:ro} #(nj/get-connection src {:read-only true})))
+    (check "get-datasource answers a foreign DataSource itself" true
+           (identical? src (nj/get-datasource src))))
+
+  (with-open [c (nj/get-connection "sqlite::memory:" {:read-only true :auto-commit false})]
+    (let [sc (proto/connection (nj/conn-raw c))]
+      (check "get-connection sets :read-only and :auto-commit on our own connection" [true false]
+             [(.isReadOnly sc) (.getAutoCommit sc)])))
+
+  (with-open [sc (.getConnection (nj/get-datasource "sqlite::memory:"))]
+    (nj/execute! sc ["create table raw_t (x integer)"])
+    (nj/with-transaction [t sc] (nj/execute! t ["insert into raw_t values (1)"]))
+    (threw? #(nj/with-transaction [t sc]
+               (nj/execute! t ["insert into raw_t values (2)"])
+               (throw (ex-info "boom" {}))))
+    (check "a transaction on what .getConnection answers commits and rolls back" [{:x 1}]
+           (nj/execute! sc ["select x from raw_t"]))))
+
 (defn run [check]
   (foreign-checks check)
+  (foreign-failure-checks check)
   (println "next.jdbc surface over sqlite (:memory:)")
   (let [conn (nj/get-connection "sqlite::memory:")]
     (nj/execute! conn "create table t (id integer primary key, x integer)")

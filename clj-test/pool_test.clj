@@ -232,10 +232,13 @@
                             :idle-timeout 20 :housekeeping-period-ms 5})]
     (let [rs (doall (repeatedly 3 #(pool/acquire p 1000)))]
       (doseq [r rs] (pool/release p r)))
+    ;; however many there are: the housekeeper's own top-up can have added one
+    ;; as the first was being opened
     (check "resources idle past :idle-timeout are retired without a borrower, down to :minimum-idle"
-           [2 1]
-           (within 1500 #(when (= 2 (count-of log :destroy))
-                           [(count-of log :destroy) (:idle (pool/stats p))])))
+           true
+           (boolean (within 1500 #(when (and (= 1 (:idle (pool/stats p)))
+                                             (= (dec (count-of log :connect)) (count-of log :destroy)))
+                                       true))))
     (pool/close! p))
 
   (let [log (atom [])
@@ -255,6 +258,18 @@
            (do (pool/release p (pool/acquire p 1000))
                (within 1500 #(:housekeeping (pool/metrics p)))))
     (pool/close! p))
+
+  ;; Returning a resource takes it out of the pool for a moment, while it is
+  ;; reset. A housekeeper that looked at the pool in that moment found it
+  ;; empty and let go of it, and nothing started another.
+  (let [kept (atom 0)]
+    (dotimes [_ 30]
+      (let [p (pool/fixed-pool (fake-connector (atom []))
+                               {:pool-name "hand-back" :maximum-pool-size 1 :idle-timeout 60000})]
+        (pool/release p (pool/acquire p 1000))
+        (when (:housekeeping (pool/metrics p)) (swap! kept inc))
+        (pool/close! p)))
+    (check "a pool with an idle resource always has a housekeeper" 30 @kept))
 
   (let [log (atom [])
         p (pool/fixed-pool (fake-connector log)
@@ -501,6 +516,123 @@
     (doseq [p [leaky prompt unsung touchy]]
       (pool/close! p))))
 
+(defn- suspension-checks [check]
+  (println "suspension")
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log) {:pool-name "closed-shop" :maximum-pool-size 1})]
+    (pool/release p (pool/acquire p 1000))
+    (check "a pool does not suspend unless it allows it" :suspension (threw #(pool/suspend! p)))
+    (check "and goes on lending" false (pool/suspended? p))
+    (check "with the resource it already had" 1 (:id (pool/acquire p 1000)))
+    (pool/close! p))
+
+  (let [p (pool/fixed-pool (fake-connector (atom []))
+                           {:pool-name "siesta" :maximum-pool-size 1 :allow-pool-suspension true})
+        r (pool/acquire p 1000)]
+    (check "suspend! answers whether the pool is suspended" true (pool/suspend! p))
+    (pool/release p r)
+    (check "a suspended pool lends nothing, not even what is idle" :timeout (threw #(pool/acquire p 50)))
+    (check "and says so in the error" true
+           (boolean (some-> (try (pool/acquire p 50) nil (catch Exception e (ex-message e)))
+                            (str/includes? "suspended"))))
+    (check "the idle resource is kept for when it resumes" {:idle 1 :suspended true}
+           (select-keys (pool/stats p) [:idle :suspended]))
+    (check "suspend! again changes nothing" true (pool/suspend! p))
+    (check "resume! answers whether it is still suspended" false (pool/resume! p))
+    (check "and lending resumes with what was idle" 1 (:id (pool/acquire p 1000)))
+    (check "resume! on a running pool changes nothing" false (pool/resume! p))
+    (pool/close! p))
+
+  (let [p (pool/fixed-pool (fake-connector (atom []))
+                           {:pool-name "revive" :maximum-pool-size 1 :allow-pool-suspension true})
+        r (pool/acquire p 1000)]
+    (pool/suspend! p)
+    (let [waiter (future (pool/acquire p 5000))]
+      (Thread/sleep 30)
+      (check "a borrower arriving during a suspension waits" :waiting (deref waiter 20 :waiting))
+      (pool/release p r)
+      (check "rather than taking what comes back" :waiting (deref waiter 50 :waiting))
+      (pool/resume! p)
+      (check "and is lent to as soon as it resumes" {:id 1} (deref waiter 2000 :hung)))
+    (pool/close! p))
+
+  (let [p (pool/fixed-pool (fake-connector (atom []))
+                           {:pool-name "last-call" :maximum-pool-size 1 :allow-pool-suspension true})]
+    (pool/suspend! p)
+    (let [waiter (future (threw #(pool/acquire p 30000)))]
+      (Thread/sleep 30)
+      (pool/close! p)
+      (check "closing a suspended pool wakes those waiting for it" :closed (deref waiter 2000 :hung)))
+    (check "and leaves it not suspended" false (pool/suspended? p)))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log)
+                           {:pool-name "paused" :maximum-pool-size 1 :idle-timeout 20
+                            :housekeeping-period-ms 5 :allow-pool-suspension true})]
+    (pool/release p (pool/acquire p 1000))
+    (pool/suspend! p)
+    (Thread/sleep 120)
+    (check "the housekeeper rests while the pool is suspended" 0 (count-of log :destroy))
+    (pool/resume! p)
+    (check "and retires what sat idle once it resumes" true
+           (boolean (within 1000 #(when (pos? (count-of log :destroy)) true))))
+    (pool/close! p)))
+
+;; A Pool as written before 0.7.0: the five methods there were, no more.
+(defrecord LegacyPool []
+  pool/Pool
+  (acquire [_] :legacy)
+  (acquire [_ _] :legacy)
+  (release [_ _] nil)
+  (close! [_] nil)
+  (stats [_] {:open 1}))
+
+(defn- metrics-checks [check]
+  (println "metrics")
+  (let [events (atom [])
+        p (pool/fixed-pool (fake-connector (atom []) :reset (constantly false))
+                           {:pool-name "counted" :maximum-pool-size 1
+                            :metrics-tracker (fn [event info] (swap! events conj [event info]))})
+        r (pool/acquire p 1000)]
+    (pool/release p r)
+    (let [r2 (pool/acquire p 1000)]
+      (threw #(pool/acquire p 50))
+      (pool/close! p)
+      (pool/release p r2))
+    (check "the tracker hears of every resource that comes and goes"
+           [:created :acquired :released :retired :created :acquired :timeouts :released :retired]
+           (mapv first @events))
+    (check "with why it went" [:reset-refused :closed]
+           (mapv (comp :reason second) (filter #(= :retired (first %)) @events)))
+    (check "with how long the borrower waited" true
+           (every? #(contains? (second %) :waited-ms) (filter #(= :timeouts (first %)) @events)))
+    (check "with how long each resource was held" true
+           (every? #(contains? (second %) :held-ms) (filter #(= :released (first %)) @events)))
+    (check "and the pool keeps the same count"
+           {:created 2 :acquired 2 :released 2 :retired 2 :timeouts 1}
+           (select-keys (pool/metrics p) [:created :acquired :released :retired :timeouts])))
+
+  (let [p (pool/fixed-pool (fake-connector (atom []))
+                           {:pool-name "deaf" :maximum-pool-size 1
+                            :metrics-tracker (fn [_ _] (throw (ex-info "metrics are down" {})))})]
+    (check "a tracker that throws costs the pool nothing" 1 (:id (pool/acquire p 1000)))
+    (pool/close! p))
+
+  (let [legacy (->LegacyPool)]
+    (check "a Pool from before 0.7.0 answers metrics with its stats" {:open 1} (pool/metrics legacy))
+    (check "and has no name" nil (pool/pool-name legacy))
+    (check "is open" false (pool/closed? legacy))
+    (check "and not suspended" false (pool/suspended? legacy))
+    (check "cannot suspend" :threw (threw #(pool/suspend! legacy)))
+    (check "and resumes to nothing" false (pool/resume! legacy)))
+
+  (let [d (ds/pooled-datasource "sqlite::memory:" {:pool-fn (fn [_ _] (->LegacyPool))})]
+    (check "a datasource over such a Pool passes its answers through"
+           [{:open 1} nil false false]
+           [(ds/stats d) (ds/pool-name d) (ds/suspended? d) (ds/resume! d)])
+    (check "and its own suspension is refused" :threw (threw #(ds/suspend! d)))
+    (ds/close-datasource d)))
+
 (defn- tmp-db [nm]
   (let [f (str (System/getProperty "java.io.tmpdir") "/jolt-db-pool-" nm ".db")]
     (.delete (java.io.File. f))
@@ -643,6 +775,18 @@
     (check "and not the datasource's own" true (not-any? @made [:init :pool-fn]))
     (ds/close-datasource d))
 
+  (let [d (ds/pooled-datasource "sqlite::memory:" {:allow-pool-suspension true})]
+    (check "a datasource suspends its pool" true (ds/suspend! d))
+    (check "and says so" true (ds/suspended? d))
+    (check "a borrower waits no longer than it asked" :sql-timeout (threw #(ds/acquire d 50)))
+    (ds/resume! d)
+    (check "and it lends again once resumed" [{:one 1}] (nj/execute! d ["select 1 as one"]))
+    (ds/close-datasource d))
+
+  (let [d (ds/open-datasource "sqlite::memory:")]
+    (check "a plain datasource has no pool to suspend" :suspension (threw #(ds/suspend! d)))
+    (check "and is never suspended" false (ds/suspended? d)))
+
   (doseq [[label opts want]
           [["renamed" {:max-size 1} ":maximum-pool-size"]
            ["renamed" {:init-sql ["select 1"]} ":connection-init-sql"]
@@ -769,6 +913,8 @@
   (housekeeper-checks check)
   (validation-checks check)
   (leak-checks check)
+  (suspension-checks check)
+  (metrics-checks check)
   (sqlite-checks check)
   (driver-hook-checks check)
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]

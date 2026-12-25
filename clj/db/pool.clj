@@ -28,7 +28,7 @@
   (release [p r] "Give a borrowed resource back.")
   (close! [p] "Stop lending. Idle resources close now, borrowed ones when they come back.")
   (stats [p] "A snapshot: {:pool-name :maximum-pool-size :minimum-idle :open :idle :in-use :validating :waiting :suspended :closed}. :validating are the idle resources being checked, :waiting the borrowers blocked on a free one.")
-  (metrics [p] "stats plus {:housekeeping}, whether the housekeeper thread is running, and the counters {:created :retired :acquired :released :timeouts :validation-failures :validation-timeouts :leaks :housekeeper-errors}.")
+  (metrics [p] "stats plus {:housekeeping}, whether the housekeeper thread is running, and the counters {:created :retired :acquired :released :timeouts :validation-failures :validation-timeouts :leaks :housekeeper-errors :connect-failed}.")
   (pool-name [p] "The pool's :pool-name.")
   (closed? [p] "Whether close! has run.")
   (suspended? [p] "Whether the pool is suspended: lending nothing until it resumes.")
@@ -250,12 +250,16 @@
 (defn- return-entry!
   "Put entry back on offer as idle, unless the pool closed in the meantime.
   Under the pool's lock with close!, so no entry is left behind in a closed
-  pool."
+  pool, and with the housekeeper's look at the pool: between leaving :in-use
+  and arriving here the pool reads as empty, and a housekeeper that looked
+  then has let go of it. So the housekeeper is ensured again once the entry
+  is in, in the same hold of the lock."
   [p entry]
   (locking (:guard p)
     (if (:closed @(:state p))
       (discard! p entry :closed)
-      (.offer ^LinkedBlockingQueue (:offers p) entry)))
+      (do (.offer ^LinkedBlockingQueue (:offers p) entry)
+          (ensure-housekeeper! p))))
   nil)
 
 ;; --- lending ----------------------------------------------------------------
@@ -333,6 +337,8 @@
       outcome
       (do
         (swap! (:state p) update :probing conj entry)
+        ;; visible again as one being checked, so looked after again too
+        (ensure-housekeeper! p)
         (if (compare-and-set! owner :waiting :given-up)
           (do (track p :validation-timeout {:resource (:res entry)}) :timeout)
           ;; it answered in the meantime: take the answer, reading it as dead
@@ -788,7 +794,12 @@
     :on-leak                      (fn [report]) for each leak report; prints
                                   to *err* when nil
     :metrics-tracker              (fn [event info]) as the pool creates,
-                                  retires, lends and loses resources
+                                  lends and loses resources: :created,
+                                  :acquired, :released (:held-ms), :retired
+                                  (:reason), :timeouts (:waited-ms),
+                                  :validation-failed, :validation-timeout,
+                                  :leak, :leak-returned, :suspended, :resumed,
+                                  :connect-failed, :housekeeper-errors
 
   No resource is opened until the first acquire, unless :minimum-idle is set.
   An option is refused by name: one from before 0.7.0 with what it is called

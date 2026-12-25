@@ -2,7 +2,8 @@
   "Connection pooling: the generic db.pool over a fake Connector, and pooled
   datasources over sqlite through next.jdbc and jdbc.core. Called from
   jdbc.core-test/-main; shares its check plumbing."
-  (:require [db.pool :as pool]
+  (:require [clojure.string :as str]
+            [db.pool :as pool]
             [db.jdbc-shim :as shim]
             [db.datasource :as ds]
             [jdbc.core :as jc]
@@ -14,9 +15,9 @@
   the SQLException a datasource turns those into, else :threw."
   [f]
   (try (f) :returned
-       (catch java.sql.SQLException e
-         (get {"08001" :sql-timeout "08003" :sql-closed} (.getSQLState e) :threw))
-       (catch Exception e (or (:jdbc/pool (ex-data e)) :threw))))
+        (catch java.sql.SQLException e
+          (get {"08001" :sql-timeout "08003" :sql-closed} (.getSQLState e) :threw))
+        (catch Exception e (or (:jdbc/pool (ex-data e)) :threw))))
 
 (defn- fake-connector
   "A Connector whose resources are numbered maps; `log` records every call."
@@ -32,36 +33,90 @@
 
 (defn- count-of [log k] (count (filter #(= k (first %)) @log)))
 
+(defn- rejects
+  "The message fixed-pool throws for opts, or nil when it accepts them."
+  [opts]
+  (try (pool/fixed-pool (fake-connector (atom [])) opts) nil
+       (catch IllegalArgumentException e (ex-message e))))
+
+(defn- option-checks [check]
+  (println "pool options")
+  (doseq [[label opts mentions]
+          [["an option renamed before 0.7.0 is named" {:max-size 2} ":maximum-pool-size"]
+           ["a timeout renamed before 0.7.0 is named" {:acquire-timeout-ms 5} ":connection-timeout"]
+           ["an idle limit renamed before 0.7.0 is named" {:max-idle-ms 5} ":idle-timeout"]
+           ["a lifetime renamed before 0.7.0 is named" {:max-lifetime-ms 5} ":max-lifetime"]
+           ["an unknown option is refused" {:nonsense 1} "unknown pool option :nonsense"]
+           ["a zero pool size is refused" {:maximum-pool-size 0} ":maximum-pool-size"]
+           ["a negative idle minimum is refused" {:minimum-idle -1} ":minimum-idle"]
+           ["an idle minimum above the pool size is refused"
+            {:minimum-idle 3 :maximum-pool-size 2} ":minimum-idle"]
+           ["a validation timeout that outlasts the connection timeout is refused"
+            {:connection-timeout 1000 :validation-timeout 5000} ":validation-timeout"]
+           ["a negative connection timeout is refused" {:connection-timeout -1} ":connection-timeout"]
+           ["a leak threshold under two seconds is refused"
+            {:leak-detection-threshold 1999} ":leak-detection-threshold"]
+           ["a keepalive that outlasts the lifetime is refused"
+            {:keepalive-time 100 :max-lifetime 100} ":keepalive-time"]
+           ["a zero housekeeping period is refused" {:housekeeping-period-ms 0} ":housekeeping-period-ms"]
+           ["a non-boolean suspension flag is refused" {:allow-pool-suspension :yes}
+            ":allow-pool-suspension"]
+           ["a non-string pool name is refused" {:pool-name :main} ":pool-name"]]]
+    (check label true (boolean (some-> (rejects opts) (str/includes? mentions)))))
+  (check "a two second leak threshold is accepted" nil (rejects {:leak-detection-threshold 2000}))
+  (check "no limit is written as zero or nil" nil
+         (rejects {:idle-timeout 0 :max-lifetime nil}))
+  (check "an idle minimum up to the pool size is accepted" nil
+         (rejects {:minimum-idle 2 :maximum-pool-size 2}))
+  (check "a validation timeout of zero waits for the check" nil (rejects {:validation-timeout 0})))
+
+(defn- unnamed-pool-name
+  "What fixed-pool calls itself when not told."
+  []
+  (pool/pool-name (pool/fixed-pool (fake-connector (atom [])))))
+
 (defn- generic-checks [check]
   (println "db.pool over a fake connector")
   (let [log (atom [])
-        p (pool/fixed-pool (fake-connector log) {:max-size 2})]
+        p (pool/fixed-pool (fake-connector log) {:pool-name "main" :maximum-pool-size 2})]
+    (check "the pool takes its name" "main" (pool/pool-name p))
+    (check "a fresh pool is open" false (pool/closed? p))
     (dotimes [_ 5] (pool/release p (pool/acquire p)))
     (check "a released resource is reused" 1 (count-of log :connect))
     (check "each release resets the resource" 5 (count-of log :reset))
     (let [a (pool/acquire p) b (pool/acquire p)]
-      (check "max-size resources are handed out at once" 2 (count-of log :connect))
-      (check "stats while both are out" {:max-size 2 :open 2 :idle 0 :in-use 2}
+      (check "maximum-pool-size resources are handed out at once" 2 (count-of log :connect))
+      (check "stats while both are out"
+             {:pool-name "main" :maximum-pool-size 2 :minimum-idle 0
+              :open 2 :idle 0 :in-use 2 :validating 0 :waiting 0 :suspended false :closed false}
              (pool/stats p))
       (let [t0 (System/nanoTime)]
-        (check "acquire past max-size times out" :timeout
+        (check "acquire past maximum-pool-size times out" :timeout
                (threw #(pool/acquire p 50)))
         (check "the timeout is honoured" true
                (< 40 (quot (- (System/nanoTime) t0) 1000000) 1000)))
       (let [waiter (future (pool/acquire p 2000))]
         (Thread/sleep 30)
+        (check "a blocked borrower is counted as waiting" 1 (:waiting (pool/stats p)))
         (pool/release p a)
         (check "a release hands the resource to a waiting acquire" a (deref waiter 2000 :hung))
         (pool/release p @waiter))
       (pool/release p b))
-    (check "stats once everything is back" {:max-size 2 :open 2 :idle 2 :in-use 0}
+    (check "stats once everything is back"
+           {:pool-name "main" :maximum-pool-size 2 :minimum-idle 0
+            :open 2 :idle 2 :in-use 0 :validating 0 :waiting 0 :suspended false :closed false}
            (pool/stats p))
     (pool/close! p)
     (check "close! destroys the idle resources" 2 (count-of log :destroy))
+    (check "a closed pool says so" true (pool/closed? p))
     (check "acquire after close! throws" :closed (threw #(pool/acquire p))))
 
+  (let [names (repeatedly 2 unnamed-pool-name)]
+    (check "an unnamed pool is given a name" true (every? #(re-matches #"db-pool-\d+" %) names))
+    (check "and no two of them share it" 2 (count (set names))))
+
   (let [log (atom [])
-        p (pool/fixed-pool (fake-connector log :reset (constantly false)) {:max-size 1})]
+        p (pool/fixed-pool (fake-connector log :reset (constantly false)) {:maximum-pool-size 1})]
     (pool/release p (pool/acquire p))
     (pool/release p (pool/acquire p))
     (check "a resource reset refuses is destroyed, not reused" [2 2]
@@ -69,46 +124,48 @@
 
   (let [log (atom [])
         p (pool/fixed-pool (fake-connector log :reset (fn [_] (throw (ex-info "boom" {}))))
-                           {:max-size 1})]
+                           {:pool-name "boom" :maximum-pool-size 1})]
     (pool/release p (pool/acquire p))
-    (check "a reset that throws destroys the resource and frees its slot" {:max-size 1 :open 0 :idle 0 :in-use 0}
+    (check "a reset that throws destroys the resource and frees its slot"
+           {:pool-name "boom" :maximum-pool-size 1 :minimum-idle 0
+            :open 0 :idle 0 :in-use 0 :validating 0 :waiting 0 :suspended false :closed false}
            (pool/stats p)))
 
   (let [log (atom [])
         p (pool/fixed-pool (fake-connector log :valid? #(not= 1 (:id %)))
-                           {:max-size 1 :validate-after-ms 0})]
+                           {:maximum-pool-size 1 :validate-after-ms 0})]
     (pool/release p (pool/acquire p))
     (check "an idle resource that fails valid? is replaced" 2 (:id (pool/acquire p)))
     (check "and destroyed" 1 (count-of log :destroy)))
 
   (let [log (atom [])
-        p (pool/fixed-pool (fake-connector log) {:max-size 1 :max-lifetime-ms 20})]
+        p (pool/fixed-pool (fake-connector log) {:maximum-pool-size 1 :max-lifetime 20})]
     (pool/release p (pool/acquire p))
     (Thread/sleep 40)
     (check "a resource past max-lifetime is replaced on acquire" 2 (:id (pool/acquire p))))
 
   (let [log (atom [])
-        p (pool/fixed-pool (fake-connector log) {:max-size 1 :max-idle-ms 20})]
+        p (pool/fixed-pool (fake-connector log) {:maximum-pool-size 1 :idle-timeout 20})]
     (pool/release p (pool/acquire p))
     (Thread/sleep 40)
-    (check "a resource idle past max-idle is replaced on acquire" 2 (:id (pool/acquire p))))
+    (check "a resource idle past idle-timeout is replaced on acquire" 2 (:id (pool/acquire p))))
 
   (let [log (atom [])
         fail (atom true)
-        p (pool/fixed-pool (fake-connector log :fail-connect #(deref fail)) {:max-size 1})]
+        p (pool/fixed-pool (fake-connector log :fail-connect #(deref fail)) {:maximum-pool-size 1})]
     (check "a failed connect throws" :threw (threw #(pool/acquire p 50)))
     (reset! fail false)
     (check "a failed connect does not leak the slot" 1 (:id (pool/acquire p 50))))
 
   (let [log (atom [])
-        p (pool/fixed-pool (fake-connector log) {:max-size 1})
+        p (pool/fixed-pool (fake-connector log) {:maximum-pool-size 1})
         r (pool/acquire p)]
     (pool/close! p)
     (pool/release p r)
     (check "a resource returned after close! is destroyed" 1 (count-of log :destroy)))
 
   (let [log (atom [])
-        p (pool/fixed-pool (fake-connector log) {:max-size 3})
+        p (pool/fixed-pool (fake-connector log) {:maximum-pool-size 3})
         done (doall (for [_ (range 6)]
                       (future (dotimes [_ 30]
                                 (let [r (pool/acquire p 5000)]
@@ -116,8 +173,9 @@
                                   (pool/release p r)))
                               :ok)))]
     (check "concurrent borrowers all finish" (repeat 6 :ok) (map #(deref % 10000 :hung) done))
-    (check "and never open more than max-size" true (<= (count-of log :connect) 3))
-    (check "every resource came back" 0 (:in-use (pool/stats p)))))
+    (check "and never open more than maximum-pool-size" true (<= (count-of log :connect) 3))
+    (check "every resource came back" 0 (:in-use (pool/stats p)))
+    (pool/close! p)))
 
 (defn- tmp-db [nm]
   (let [f (str (System/getProperty "java.io.tmpdir") "/jolt-db-pool-" nm ".db")]
@@ -128,21 +186,26 @@
   (println "pooled datasources over sqlite")
   (let [inits (atom 0)
         d (ds/pooled-datasource {:dbtype "sqlite" :dbname (tmp-db "a")}
-                                {:max-size 2
+                                {:pool-name "sqlite-a"
+                                 :maximum-pool-size 2
                                  :init (fn [c] (swap! inits inc)
                                          (nj/execute! c ["pragma busy_timeout = 2000"]))
-                                 :init-sql ["pragma cache_size = -1234"]})]
+                                 :connection-init-sql ["pragma cache_size = -1234"]})]
     (check "a pooled datasource answers instance? DataSource" true
            (instance? javax.sql.DataSource d))
     (nj/execute! d ["create table t (id integer primary key, x integer)"])
     (dotimes [i 20] (nj/execute! d ["insert into t (x) values (?)" i]))
     (check "operations on a pooled datasource share one connection" 1 @inits)
-    (check ":init-sql ran on the connection" {:cache_size -1234}
+    (check ":connection-init-sql ran on the connection" {:cache_size -1234}
            (nj/execute-one! d ["pragma cache_size"]))
     (check ":init ran on the connection" {:timeout 2000}
            (nj/execute-one! d ["pragma busy_timeout"]))
-    (check "the connection went back to the pool" {:max-size 2 :open 1 :idle 1 :in-use 0}
+    (check "the connection went back to the pool"
+           {:pool-name "sqlite-a" :maximum-pool-size 2 :minimum-idle 0
+            :open 1 :idle 1 :in-use 0 :validating 0 :waiting 0 :suspended false :closed false}
            (ds/stats d))
+    (check "a fresh datasource is running" [false true] [(ds/closed? d) (ds/running? d)])
+    (check "a datasource answers its pool's name" "sqlite-a" (ds/pool-name d))
 
     (with-open [c (nj/get-connection d)]
       (nj/execute! c ["BEGIN"])
@@ -186,7 +249,7 @@
       (check "a connection left read-only is discarded, not reused" (inc before) @inits))
 
     (let [a (ds/acquire d) b (ds/acquire d)]
-      (check "a pooled datasource gives out max-size connections, then throws SQLException" :sql-timeout
+      (check "a pooled datasource gives out maximum-pool-size connections, then throws SQLException" :sql-timeout
              (threw #(ds/acquire d 50)))
       (.close a) (.close b))
 
@@ -200,18 +263,27 @@
              (nj/execute-one! d ["select count(*) as n from t where x >= 1000"])))
 
     (ds/close-datasource d)
-    (check "close-datasource closes the pool" {:max-size 2 :open 0 :idle 0 :in-use 0}
+    (check "close-datasource closes the pool"
+           {:pool-name "sqlite-a" :maximum-pool-size 2 :minimum-idle 0
+            :open 0 :idle 0 :in-use 0 :validating 0 :waiting 0 :suspended false :closed true}
            (ds/stats d))
+    (check "a closed datasource says so" [true false] [(ds/closed? d) (ds/running? d)])
     (check "acquire after close-datasource throws SQLException" :sql-closed
            (threw #(nj/execute! d ["select 1"]))))
 
-  (let [d (ds/pooled-datasource "sqlite::memory:" {:max-size 8})]
+  (let [d (ds/pooled-datasource "sqlite::memory:" {:maximum-pool-size 8})]
     (nj/execute! d ["create table m (x integer)"])
     (nj/execute! d ["insert into m values (1)"])
     (check "a pooled :memory: database is one connection, so it persists" [{:x 1}]
            (nj/execute! d ["select x from m"]))
-    (check "its pool is capped at one" 1 (:max-size (ds/stats d)))
+    (check "its pool is capped at one" 1 (:maximum-pool-size (ds/stats d)))
     (ds/close-datasource d))
+
+  (doseq [sql ["pragma cache_size = -99" ["pragma cache_size = -99"]]]
+    (let [d (ds/pooled-datasource "sqlite::memory:" {:connection-init-sql sql})]
+      (check (str ":connection-init-sql as a " (if (string? sql) "string" "vector") " ran")
+             {:cache_size -99} (nj/execute-one! d ["pragma cache_size"]))
+      (ds/close-datasource d)))
 
   (let [made (atom nil)
         d (ds/pooled-datasource {:dbtype "sqlite" :dbname ":memory:"}
@@ -219,10 +291,22 @@
                                             (reset! made opts)
                                             (pool/fixed-pool connector opts))})]
     (check ":pool-fn builds the pool" [{:one 1}] (nj/execute! d ["select 1 as one"]))
-    (check ":pool-fn is handed the options" true (map? @made))
+    (check ":pool-fn is handed the pool options" true (map? @made))
+    (check "and not the datasource's own" true (not-any? @made [:init :pool-fn]))
     (ds/close-datasource d))
 
-  (check "the plain datasource still opens per call" {:max-size nil :open nil :idle nil :in-use nil}
+  (doseq [[label opts want]
+          [["renamed" {:max-size 1} ":maximum-pool-size"]
+           ["renamed" {:init-sql ["select 1"]} ":connection-init-sql"]
+           ["unknown" {:nonsense 1} "unknown datasource option :nonsense"]]]
+    (check (str "a " label " datasource option is refused") true
+           (boolean (some-> (try (ds/pooled-datasource "sqlite::memory:" opts) nil
+                                 (catch IllegalArgumentException e (ex-message e)))
+                            (str/includes? want)))))
+
+  (check "the plain datasource still opens per call"
+         {:pool-name nil :maximum-pool-size nil :minimum-idle nil
+          :open nil :idle nil :in-use nil :validating nil :waiting nil :suspended false :closed false}
          (ds/stats (ds/open-datasource "sqlite::memory:"))))
 
 (defn- hook-driver
@@ -230,11 +314,11 @@
   hooks a third-party driver registers."
   []
   (let [run! (fn [h sql]
-               (swap! (:log h) conj sql)
-               (case sql
-                 "BEGIN" (reset! (:tx h) true)
-                 ("COMMIT" "ROLLBACK") (reset! (:tx h) false)
-                 nil))]
+                (swap! (:log h) conj sql)
+                (case sql
+                  "BEGIN" (reset! (:tx h) true)
+                  ("COMMIT" "ROLLBACK") (reset! (:tx h) false)
+                  nil))]
     {:uri-prefixes ["pooldb:"] :vendor-names #{"pooldb"} :product-name "PoolDB"
      :isolation 2 :returning? false
      :connect (fn [spec] {:spec spec :log (atom []) :tx (atom false) :alive (atom true)})
@@ -251,7 +335,7 @@
 (defn- driver-hook-checks [check]
   (println "pooling a registered driver through its hooks")
   (shim/register-driver! :pooldb (hook-driver))
-  (let [d (ds/pooled-datasource "pooldb:x" {:max-size 3 :validate-after-ms 0})
+  (let [d (ds/pooled-datasource "pooldb:x" {:maximum-pool-size 3 :validate-after-ms 0})
         handle (fn [c] (jolt.host/ref-get (jdbc.proto/connection c) :handle))
         h (with-open [c (ds/acquire d)]
             (nj/execute! c ["BEGIN"])
@@ -261,20 +345,20 @@
     (let [h2 (with-open [c (ds/acquire d)] (handle c))]
       (check ":valid? false replaces the idle connection" false (identical? h h2))
       (check "and closes the dead one" :closed (last @(:log h))))
-    (check ":max-pool-size is not asked for a spec it does not cap" 3 (:max-size (ds/stats d)))
+    (check ":max-pool-size is not asked for a spec it does not cap" 3 (:maximum-pool-size (ds/stats d)))
     (ds/close-datasource d))
-  (let [d (ds/pooled-datasource "pooldb:single" {:max-size 5})]
-    (check ":max-pool-size caps the pool" 1 (:max-size (ds/stats d)))
+  (let [d (ds/pooled-datasource "pooldb:single" {:maximum-pool-size 5})]
+    (check ":max-pool-size caps the pool" 1 (:maximum-pool-size (ds/stats d)))
     (ds/close-datasource d)))
 
 (defn- pg-checks [check pg-uri]
   (println "pooled datasources over postgres")
-  (let [d (ds/pooled-datasource pg-uri {:max-size 2 :validate-after-ms 0
-                                        :init-sql ["SET application_name = 'jolt-pool'"]})
+  (let [d (ds/pooled-datasource pg-uri {:maximum-pool-size 2 :validate-after-ms 0
+                                        :connection-init-sql ["SET application_name = 'jolt-pool'"]})
         pid #(:pid (nj/execute-one! d ["select pg_backend_pid() as pid"]))
         p1 (pid)]
     (check "operations on a pooled postgres datasource share one backend" p1 (pid))
-    (check ":init-sql set the session" {:application_name "jolt-pool"}
+    (check ":connection-init-sql set the session" {:application_name "jolt-pool"}
            (nj/execute-one! d ["show application_name"]))
     (nj/execute! d ["drop table if exists pool_t"])
     (nj/execute! d ["create table pool_t (x integer)"])
@@ -297,6 +381,7 @@
     (ds/close-datasource d)))
 
 (defn run [check]
+  (option-checks check)
   (generic-checks check)
   (sqlite-checks check)
   (driver-hook-checks check)

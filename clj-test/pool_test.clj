@@ -364,6 +364,71 @@
            (select-keys (pool/stats p) [:in-use :validating]))
     (pool/close! p)))
 
+(defn- validation-checks [check]
+  (println "validation timeouts")
+  ;; resource 1 passes its check, but only after 300 ms
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log :valid? (fn [r] (when (= 1 (:id r)) (Thread/sleep 300)) true))
+                           {:pool-name "slow-check" :maximum-pool-size 2 :validate-after-ms 0
+                            :validation-timeout 50})
+        r1 (pool/acquire p 1000)]
+    (pool/release p r1)
+    (let [t0 (System/nanoTime)
+          r2 (pool/acquire p 2000)
+          ms (quot (- (System/nanoTime) t0) 1000000)]
+      (check "a check slower than :validation-timeout does not stall the borrower" 2 (:id r2))
+      (check "a fresh resource is lent well before the check ends" true (< ms 250))
+      (check "the slow one stays open, still being checked"
+             {:open 2 :idle 0 :in-use 1 :validating 1}
+             (select-keys (pool/stats p) [:open :idle :in-use :validating]))
+      (check "the timeout is counted" 1 (:validation-timeouts (pool/metrics p)))
+      (check "and the handle is not closed under the check" 0 (count-of log :destroy))
+      (pool/release p r2))
+    (check "it is destroyed once the check returns" 1 (within 1000 #(when (= 1 (count-of log :destroy)) 1)))
+    (check "and its slot given back" {:open 1 :idle 1 :validating 0}
+           (within 1000 #(let [s (select-keys (pool/stats p) [:open :idle :validating])]
+                           (when (= {:open 1 :idle 1 :validating 0} s) s))))
+    (check "with no error for the housekeeper" 0 (:housekeeper-errors (pool/metrics p)))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log :valid? (fn [r] (when (= 1 (:id r)) (Thread/sleep 400)) true))
+                           {:pool-name "stuck" :maximum-pool-size 2 :validate-after-ms 0
+                            :validation-timeout 50})
+        r1 (pool/acquire p 1000)]
+    (pool/release p r1)
+    (let [r2 (pool/acquire p 2000)]
+      (check "a stuck check holds its slot" :timeout (threw #(pool/acquire p 100)))
+      (check "so the pool stays within :maximum-pool-size" 2 (:open (pool/stats p)))
+      (check "with the other resource lent" 1 (:in-use (pool/stats p)))
+      (pool/release p r2))
+    (check "until the check returns and frees it" {:open 1 :idle 1 :validating 0}
+           (within 1000 #(let [s (select-keys (pool/stats p) [:open :idle :validating])]
+                           (when (= {:open 1 :idle 1 :validating 0} s) s))))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log :valid? (fn [_] (Thread/sleep 150) true))
+                           {:pool-name "patient" :maximum-pool-size 1 :validate-after-ms 0
+                            :validation-timeout 0})
+        r1 (pool/acquire p 1000)]
+    (pool/release p r1)
+    (let [t0 (System/nanoTime)
+          again (pool/acquire p 2000)
+          ms (quot (- (System/nanoTime) t0) 1000000)]
+      (check "with no :validation-timeout the check is waited for" 1 (:id again))
+      (check "however long it takes" true (<= 140 ms 400))
+      (check "and a resource that passes is kept" 0 (count-of log :destroy)))
+    (pool/close! p))
+
+  (let [log (atom [])
+        p (pool/fixed-pool (fake-connector log :valid? (fn [_] (throw (ex-info "gone" {}))))
+                           {:pool-name "throws" :maximum-pool-size 1 :validate-after-ms 0})]
+    (pool/release p (pool/acquire p 1000))
+    (check "a check that throws counts as dead" 2 (:id (pool/acquire p 1000)))
+    (check "and as a validation failure" 1 (:validation-failures (pool/metrics p)))
+    (pool/close! p)))
+
 (defn- tmp-db [nm]
   (let [f (str (System/getProperty "java.io.tmpdir") "/jolt-db-pool-" nm ".db")]
     (.delete (java.io.File. f))
@@ -471,6 +536,25 @@
            ((juxt :maximum-pool-size :minimum-idle) (ds/stats d)))
     (ds/close-datasource d))
 
+  (let [inits (atom 0)
+        d (ds/pooled-datasource "sqlite::memory:"
+                                {:pool-name "ping" :connection-test-query "select 1"
+                                 :validate-after-ms 0 :init (fn [_] (swap! inits inc))})]
+    (dotimes [_ 3] (nj/execute! d ["select 1"]))
+    (check "a passing test query keeps the connection" 1 @inits)
+    (check "and counts as no failure" 0 (:validation-failures (ds/metrics d)))
+    (ds/close-datasource d))
+
+  (let [inits (atom 0)
+        d (ds/pooled-datasource "sqlite::memory:"
+                                {:pool-name "broken-ping"
+                                 :connection-test-query "select * from no_such_table"
+                                 :validate-after-ms 0 :init (fn [_] (swap! inits inc))})]
+    (dotimes [_ 3] (nj/execute! d ["select 1"]))
+    (check "a failing test query makes every idle connection look dead" 3 @inits)
+    (check "and each one counts as a validation failure" 2 (:validation-failures (ds/metrics d)))
+    (ds/close-datasource d))
+
   (doseq [sql ["pragma cache_size = -99" ["pragma cache_size = -99"]]]
     (let [d (ds/pooled-datasource "sqlite::memory:" {:connection-init-sql sql})]
       (check (str ":connection-init-sql as a " (if (string? sql) "string" "vector") " ran")
@@ -490,7 +574,9 @@
   (doseq [[label opts want]
           [["renamed" {:max-size 1} ":maximum-pool-size"]
            ["renamed" {:init-sql ["select 1"]} ":connection-init-sql"]
-           ["unknown" {:nonsense 1} "unknown datasource option :nonsense"]]]
+           ["unknown" {:nonsense 1} "unknown datasource option :nonsense"]
+           ["malformed" {:connection-test-query [:select 1]} ":connection-test-query"]
+           ["malformed" {:transaction-isolation :eventual} ":transaction-isolation"]]]
     (check (str "a " label " datasource option is refused") true
            (boolean (some-> (try (ds/pooled-datasource "sqlite::memory:" opts) nil
                                  (catch IllegalArgumentException e (ex-message e)))
@@ -503,24 +589,28 @@
 
 (defn- hook-driver
   "A pure-Clojure driver whose handle records the SQL it ran, with the pool
-  hooks a third-party driver registers."
+  hooks a third-party driver registers. Once a handle is marked dead its
+  queries fail, as a dropped connection's do."
   []
   (let [run! (fn [h sql]
                 (swap! (:log h) conj sql)
+                ;; a dead handle fails, as a dropped connection does
+                (when-not @(:alive h)
+                  (throw (ex-info "connection is gone" {:jdbc/sql-error true})))
                 (case sql
                   "BEGIN" (reset! (:tx h) true)
                   ("COMMIT" "ROLLBACK") (reset! (:tx h) false)
                   nil))]
     {:uri-prefixes ["pooldb:"] :vendor-names #{"pooldb"} :product-name "PoolDB"
      :isolation 2 :returning? false
-     :connect (fn [spec] {:spec spec :log (atom []) :tx (atom false) :alive (atom true)})
+     :connect (fn [spec] {:spec spec :log (atom []) :tx (atom false) :alive (atom true) :checks (atom 0)})
      :close (fn [h] (swap! (:log h) conj :closed) nil)
      :query-raw (fn [h sql _] (run! h sql) {:labels ["one"] :rows [[1]]})
      :update (fn [h sql _] (run! h sql) 0)
      :execute-any (fn [h sql _] (run! h sql) {:labels [] :rows [] :count 0})
      :execute-batch (fn [_ _ groups] (mapv (constantly {:labels [] :rows [] :count 1}) groups))
      :max-params (fn [_] 100)
-     :valid? (fn [h] @(:alive h))
+     :valid? (fn [h] (swap! (:checks h) inc) @(:alive h))
      :in-transaction? (fn [h] @(:tx h))
      :max-pool-size (fn [spec] (when (clojure.string/includes? spec "single") 1))}))
 
@@ -541,6 +631,23 @@
     (ds/close-datasource d))
   (let [d (ds/pooled-datasource "pooldb:single" {:maximum-pool-size 5})]
     (check ":max-pool-size caps the pool" 1 (:maximum-pool-size (ds/stats d)))
+    (ds/close-datasource d))
+
+  ;; a driver with no :valid? of its own, checked with a query instead
+  (shim/register-driver! :qdb (assoc (dissoc (hook-driver) :valid?)
+                                     :uri-prefixes ["qdb:"] :vendor-names #{"qdb"}))
+  (let [d (ds/pooled-datasource "qdb:x" {:pool-name "qdb" :maximum-pool-size 2 :validate-after-ms 0
+                                         :connection-test-query "select 1"})
+        handle (fn [c] (jolt.host/ref-get (jdbc.proto/connection c) :handle))
+        h (with-open [c (ds/acquire d)] (handle c))]
+    (with-open [c (ds/acquire d)]
+      (check "a passing :connection-test-query lets a connection be reused" true (identical? h (handle c))))
+    (check "it is asked of the idle connection" ["select 1"] @(:log h))
+    (reset! (:alive h) false)
+    (let [h2 (with-open [c (ds/acquire d)] (handle c))]
+      (check "a connection that fails it is replaced" false (identical? h h2))
+      (check "the query is tried, then the connection closed" ["select 1" "select 1" :closed] @(:log h))
+      (check "and it counts as a validation failure" 1 (:validation-failures (ds/metrics d))))
     (ds/close-datasource d)))
 
 (defn- pg-checks [check pg-uri]
@@ -570,12 +677,25 @@
       (check "a backend that died while idle is replaced" true
              (let [p3 (pid)] (and (some? p3) (not= p2 p3)))))
     (nj/execute! d ["drop table pool_t"])
+    (ds/close-datasource d))
+
+  (let [d (ds/pooled-datasource pg-uri {:pool-name "pg-ping" :maximum-pool-size 1
+                                        :validate-after-ms 0 :connection-test-query "select 1"})
+        pid #(:pid (nj/execute-one! d ["select pg_backend_pid() as pid"]))
+        p1 (pid)]
+    (with-open [c (nj/get-connection pg-uri)]
+      (nj/execute! c ["select pg_terminate_backend(?)" p1]))
+    (Thread/sleep 100)
+    (check "a killed backend is replaced on the strength of a test query" true
+           (let [p2 (pid)] (and (some? p2) (not= p1 p2))))
+    (check "and the failure is counted" 1 (:validation-failures (ds/metrics d)))
     (ds/close-datasource d)))
 
 (defn run [check]
   (option-checks check)
   (generic-checks check)
   (housekeeper-checks check)
+  (validation-checks check)
   (sqlite-checks check)
   (driver-hook-checks check)
   (when-let [pg-uri (System/getenv "JOLT_TEST_PG_URI")]

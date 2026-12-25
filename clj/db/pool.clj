@@ -318,7 +318,6 @@
   call may still be inside the driver would free it under that call."
   [p entry]
   (swap! (:state p) update :probing without-entry entry)
-  (track p :validation-timeout {:resource (:res entry)})
   (retire! p entry :validation-timeout))
 
 (defn- await-check
@@ -332,7 +331,7 @@
       (do
         (swap! (:state p) update :probing conj entry)
         (if (compare-and-set! owner :waiting :given-up)
-          :timeout
+          (do (track p :validation-timeout {:resource (:res entry)}) :timeout)
           ;; it answered in the meantime: take the answer, reading it as dead
           ;; should it somehow never arrive, rather than wait on it for good
           (do (swap! (:state p) update :probing without-entry entry)

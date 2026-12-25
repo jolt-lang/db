@@ -358,8 +358,8 @@
            (catch Exception _ :dead)))))
 
 (defn- take-offer
-  "Take an item off the queue by identity of value: nil when another thread got
-  there first."
+  "Take an item off the queue: nil when another thread got there first. An
+  entry carries a serial of its own, so it is matched only against itself."
   [p item]
   (.remove ^LinkedBlockingQueue (:offers p) item))
 

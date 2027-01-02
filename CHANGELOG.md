@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2027-01-02
+
+### Fixed
+
+- Construct `java.sql.BatchUpdateException` with the standard 4-argument `(msg, state, code, int[])` constructor matching JDK 21 and Jolt 0.8.38+.
+- Split `ManagedPool` (`metrics`, `pool-name`, `closed?`, `suspended?`, `suspend!`, `resume!`) from `Pool` so pre-0.7.0 `Pool` implementations inherit the `Object` defaults without hitting `AbstractMethodError` under JVM-parity protocol dispatch.
+
 ## [0.7.0] - 2026-12-24
 
 ### Changed (breaking)

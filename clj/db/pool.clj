@@ -27,7 +27,9 @@
   (acquire [p] [p timeout-ms] "Borrow a resource, waiting up to timeout-ms (by default :connection-timeout) when none is free.")
   (release [p r] "Give a borrowed resource back.")
   (close! [p] "Stop lending. Idle resources close now, borrowed ones when they come back.")
-  (stats [p] "A snapshot: {:pool-name :maximum-pool-size :minimum-idle :open :idle :in-use :validating :waiting :suspended :closed}. :validating are the idle resources being checked, :waiting the borrowers blocked on a free one.")
+  (stats [p] "A snapshot: {:pool-name :maximum-pool-size :minimum-idle :open :idle :in-use :validating :waiting :suspended :closed}. :validating are the idle resources being checked, :waiting the borrowers blocked on a free one."))
+
+(defprotocol ManagedPool
   (metrics [p] "stats plus {:housekeeping}, whether the housekeeper thread is running, and the counters {:created :retired :acquired :released :timeouts :validation-failures :validation-timeouts :leaks :housekeeper-errors :connect-failed}.")
   (pool-name [p] "The pool's :pool-name.")
   (closed? [p] "Whether close! has run.")
@@ -751,6 +753,7 @@
        :waiting @waiters
        :suspended suspended
        :closed closed}))
+  ManagedPool
   (metrics [p]
     (let [{:keys [counters]} @state]
       (merge (stats p)
@@ -779,7 +782,7 @@
 
 ;; A Pool from before these methods existed, or one with no use for them, gets
 ;; these instead of a missing-method error.
-(extend-protocol Pool
+(extend-protocol ManagedPool
   java.lang.Object
   (metrics [p] (stats p))
   (pool-name [_] nil)

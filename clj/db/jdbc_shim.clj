@@ -85,7 +85,7 @@
                        [(:jdbc/sql-state d) (:jdbc/error-code d)])]
     (cond
       (and (nil? state) (nil? code)) (jolt.host/throwable class-name msg)
-      (= class-name "java.sql.BatchUpdateException") (java.sql.BatchUpdateException. msg state (or code 0))
+      (= class-name "java.sql.BatchUpdateException") (java.sql.BatchUpdateException. msg state (or code 0) (int-array 0))
       :else (java.sql.SQLException. msg state (or code 0)))))
 
 (defn- as-sql-error [e]
